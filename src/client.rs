@@ -145,10 +145,17 @@ fn host_only(entry: &str) -> String {
     host.trim().to_ascii_lowercase()
 }
 
-/// The host of an absolute URL, in lower case.
+/// The host of an absolute URL, in lower case, without the brackets of an IPv6 literal.
 fn host_of(url: &str) -> Option<String> {
     let uri: http::Uri = url.parse().ok()?;
-    uri.host().map(str::to_ascii_lowercase)
+    let host = uri.host()?;
+    // `http::Uri::host` keeps the brackets (`[::1]`), but the host itself is what entries and
+    // requests are compared on, and what [`host_only`] stores for an entry.
+    let host = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((inside, _)) => inside,
+        None => host,
+    };
+    Some(host.to_ascii_lowercase())
 }
 
 /// Where the client tells what it waits for.
@@ -1187,6 +1194,14 @@ mod domain_tests {
         assert!(matches("::1", "::1"));
         assert!(matches("http://[::1]:8080/", "::1"));
         assert!(!matches("[::1]", "::2"));
+        // Through the real request path: `host_of` strips the brackets of the URL, so an
+        // entry for `[::1]` matches the host of a request to `http://[::1]:8080/`.
+        let host = host_of("http://[::1]:8080/x").expect("the host of an IPv6 URL");
+        assert_eq!(host, "::1");
+        assert!(matches("[::1]", &host));
+        assert!(matches("::1", &host));
+        assert!(matches("http://[::1]:8080/", &host));
+        assert!(!matches("[::2]", &host));
     }
 
     #[test]
@@ -1240,6 +1255,11 @@ mod domain_tests {
         assert_eq!(
             host_of("http://127.0.0.1:8080/x").as_deref(),
             Some("127.0.0.1")
+        );
+        assert_eq!(
+            host_of("http://[::1]:8080/x").as_deref(),
+            Some("::1"),
+            "the brackets of an IPv6 literal are not part of the host"
         );
         assert_eq!(
             host_of("https://example.test:8443/"),
