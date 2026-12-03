@@ -1,0 +1,68 @@
+name: ci
+
+# Every push and every pull request: the tests on Windows, macOS and Linux, and the lints. Nothing is
+# published: this repository is a library, read as a `git` dependency rather than through a release.
+on:
+    push:
+        paths-ignore:
+            - "**.md"
+            - "LICENSE*"
+            - "docs/**"
+            - ".gitignore"
+            - ".gitattributes"
+            - ".editorconfig"
+            - ".vscode/**"
+            - ".github/workflows/security.yml"
+            - "**/.DS_Store"
+        branches: ["**"]
+    pull_request:
+        paths-ignore:
+            - "**.md"
+            - "LICENSE*"
+            - "docs/**"
+            - ".gitignore"
+            - ".gitattributes"
+            - ".editorconfig"
+            - ".vscode/**"
+            - ".github/workflows/security.yml"
+            - "**/.DS_Store"
+
+permissions:
+    contents: read
+
+# A newer run on the same branch cancels the one that is still going.
+concurrency:
+    group: ci-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    RUST_BACKTRACE: 1
+
+jobs:
+    test:
+        name: Test - ${{ matrix.os }}
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [windows-latest, macos-latest, ubuntu-latest]
+        runs-on: ${{ matrix.os }}
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+            - uses: Swatinem/rust-cache@v2
+            - name: Test
+              run: cargo test --locked
+
+    lint:
+        name: Lint
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt, clippy
+            - uses: Swatinem/rust-cache@v2
+            - name: rustfmt
+              run: cargo fmt --all --check
+            - name: clippy
+              run: cargo clippy --locked --all-targets -- -D warnings

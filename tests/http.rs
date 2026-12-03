@@ -1,0 +1,685 @@
+//! The waits of the client, measured against a fake API server on the loopback interface and a
+//! clock that moves without waiting.
+//!
+//! Every test here talks to a `TcpListener` of its own on `127.0.0.1`; nothing goes out to
+//! the network.
+
+use reqwest_toolkit::{Client, Clock, Error, RequestInterval, RetryPolicy};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// A clock whose sleep only moves the time it reports, and records every wait it was asked
+/// for.
+struct FakeClock {
+    base: Instant,
+    elapsed: Mutex<Duration>,
+    sleeps: Mutex<Vec<Duration>>,
+}
+
+impl FakeClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            elapsed: Mutex::new(Duration::ZERO),
+            sleeps: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn elapsed(&self) -> Duration {
+        *self.elapsed.lock().unwrap()
+    }
+
+    fn sleeps(&self) -> Vec<Duration> {
+        self.sleeps.lock().unwrap().clone()
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Instant {
+        self.base + self.elapsed()
+    }
+
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        // Recorded as soon as the wait is asked for, not when the future is polled.
+        *self.elapsed.lock().unwrap() += duration;
+        self.sleeps.lock().unwrap().push(duration);
+        Box::pin(async {})
+    }
+}
+
+/// One scripted answer of the fake server.
+#[derive(Debug, Clone)]
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn new(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+        }
+    }
+
+    fn header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
+    }
+
+    fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+    }
+}
+
+/// One request the fake server received.
+#[derive(Debug, Clone)]
+struct Hit {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// The fake clock's time when the request arrived.
+    at: Duration,
+}
+
+impl Hit {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// A fake API on `127.0.0.1`: answers each request with the next scripted reply (the
+/// last one repeats), and records what arrived and when.
+struct Server {
+    base_url: String,
+    hits: Arc<Mutex<Vec<Hit>>>,
+    replies: Arc<Mutex<Vec<Reply>>>,
+}
+
+impl Server {
+    fn start(clock: Arc<FakeClock>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port on the loopback interface");
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let server_hits = Arc::clone(&hits);
+        let server_replies = Arc::clone(&replies);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let _ = answer(stream, &server_hits, &server_replies, &clock);
+            }
+        });
+        Self {
+            base_url,
+            hits,
+            replies,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        self.base_url.clone()
+    }
+
+    /// Scripts the next answer.
+    fn reply(&self, reply: Reply) {
+        self.replies.lock().unwrap().push(reply);
+    }
+
+    fn hits(&self) -> Vec<Hit> {
+        self.hits.lock().unwrap().clone()
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        _ => "Unknown",
+    }
+}
+
+fn answer(
+    mut stream: TcpStream,
+    hits: &Mutex<Vec<Hit>>,
+    replies: &Mutex<Vec<Reply>>,
+    clock: &FakeClock,
+) -> std::io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    // The head, byte by byte (small requests only).
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        head.push(byte[0]);
+        if head.len() > 64 * 1024 {
+            return Ok(());
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head.split("\r\n");
+    let mut request = lines.next().unwrap_or_default().split_whitespace();
+    let method = request.next().unwrap_or_default().to_string();
+    let path = request.next().unwrap_or_default().to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string()))
+        .collect();
+    let length = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    if length > 0 {
+        stream.read_exact(&mut body)?;
+    }
+    hits.lock().unwrap().push(Hit {
+        method,
+        path,
+        headers,
+        body,
+        at: clock.elapsed(),
+    });
+    let reply = {
+        let mut replies = replies.lock().unwrap();
+        if replies.len() > 1 {
+            replies.remove(0)
+        } else if replies.len() == 1 {
+            replies[0].clone()
+        } else {
+            Reply::new(200)
+        }
+    };
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        reason(reply.status),
+        reply.body.len()
+    );
+    for (name, value) in &reply.headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("\r\n");
+    stream.write_all(out.as_bytes())?;
+    stream.write_all(&reply.body)?;
+    stream.flush()
+}
+
+fn client(server: &Server, clock: Arc<FakeClock>) -> Client {
+    Client::builder()
+        .base_url(server.base_url())
+        .user_agent("reqwest-toolkit-tests/1.0")
+        .quiet()
+        .clock(clock)
+        .build()
+}
+
+#[tokio::test]
+async fn a_429_waits_what_retry_after_says_plus_the_margin() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429).header("Retry-After", "3"));
+    server.reply(Reply::new(200).body(r#"{"ok":true}"#));
+
+    let response = client(&server, Arc::clone(&clock))
+        .get("/users/me")
+        .send()
+        .await
+        .expect("the second try succeeds");
+
+    assert_eq!(response.status, 200);
+    assert_eq!(
+        response.json::<serde_json::Value>().unwrap()["ok"],
+        serde_json::json!(true)
+    );
+    assert_eq!(server.hits().len(), 2);
+    assert_eq!(
+        clock.sleeps(),
+        vec![Duration::from_secs(3 + 5)],
+        "Retry-After 3 s plus the 5 s margin"
+    );
+}
+
+#[tokio::test]
+async fn a_429_without_retry_after_waits_the_configured_time() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429));
+    server.reply(Reply::new(200));
+
+    client(&server, Arc::clone(&clock))
+        .get("/x")
+        .send()
+        .await
+        .expect("the second try succeeds");
+
+    assert_eq!(clock.sleeps(), vec![Duration::from_secs(3600)]);
+}
+
+#[tokio::test]
+async fn a_429_is_given_up_after_rate_limit_tries() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().rate_limit_tries = 2;
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(server.hits().len(), 1 + 2, "the first try and two waits");
+    assert_eq!(
+        clock.sleeps(),
+        vec![Duration::from_secs(3600), Duration::from_secs(3600)]
+    );
+}
+
+#[tokio::test]
+async fn a_zero_rate_limit_wait_makes_a_429_an_error_at_once() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().rate_limit_wait = Duration::ZERO;
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(server.hits().len(), 1);
+    assert!(clock.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn a_500_is_retried_with_an_exponential_backoff() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(500));
+    server.reply(Reply::new(500));
+    server.reply(Reply::new(200));
+    let mut client = client(&server, Arc::clone(&clock));
+    let policy = client.retry_mut();
+    policy.base_delay = Duration::from_millis(100);
+    policy.multiplier = 2.0;
+    policy.jitter = false;
+    policy.max_delay = Duration::from_secs(1);
+    policy.max_attempts = 3;
+
+    client
+        .get("/x")
+        .send()
+        .await
+        .expect("the third try succeeds");
+
+    assert_eq!(server.hits().len(), 3);
+    assert_eq!(
+        clock.sleeps(),
+        vec![Duration::from_millis(100), Duration::from_millis(200)]
+    );
+}
+
+#[tokio::test]
+async fn the_backoff_stops_at_max_delay_and_then_gives_up() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(500));
+    let mut client = client(&server, Arc::clone(&clock));
+    let policy = client.retry_mut();
+    policy.base_delay = Duration::from_millis(100);
+    policy.multiplier = 10.0;
+    policy.jitter = false;
+    policy.max_delay = Duration::from_millis(150);
+    policy.max_attempts = 3;
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(500));
+    assert_eq!(server.hits().len(), 3);
+    assert_eq!(
+        clock.sleeps(),
+        vec![Duration::from_millis(100), Duration::from_millis(150)],
+        "the second wait is held at max_delay"
+    );
+}
+
+#[tokio::test]
+async fn the_interval_spaces_the_requests_of_one_client() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.interval_mut().min_interval = Duration::from_millis(200);
+
+    for _ in 0..3 {
+        client.get("/x").send().await.expect("a 200");
+    }
+
+    let hits = server.hits();
+    assert_eq!(hits.len(), 3);
+    for pair in hits.windows(2) {
+        let gap = pair[1].at.saturating_sub(pair[0].at);
+        assert!(
+            gap >= Duration::from_millis(200),
+            "requests were {gap:?} apart"
+        );
+    }
+    assert_eq!(
+        hits[0].at,
+        Duration::ZERO,
+        "the first request does not wait"
+    );
+    assert_eq!(hits[2].at, Duration::from_millis(400));
+}
+
+#[tokio::test]
+async fn another_client_does_not_wait_for_this_one() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let mut first = client(&server, Arc::clone(&clock));
+    first.interval_mut().min_interval = Duration::from_millis(200);
+    let second = client(&server, Arc::clone(&clock));
+
+    first.get("/one").send().await.expect("a 200");
+    first.get("/two").send().await.expect("a 200");
+    assert_eq!(clock.sleeps(), vec![Duration::from_millis(200)]);
+
+    second.get("/three").send().await.expect("a 200");
+    assert_eq!(
+        clock.sleeps(),
+        vec![Duration::from_millis(200)],
+        "the second client's first request waits for nothing"
+    );
+    assert_eq!(server.hits().len(), 3);
+}
+
+#[tokio::test]
+async fn a_rewritten_policy_changes_the_wait() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429));
+    server.reply(Reply::new(200));
+
+    let patient = client(&server, Arc::clone(&clock));
+    patient
+        .get("/x")
+        .send()
+        .await
+        .expect("a 200 after the wait");
+    assert_eq!(clock.sleeps(), vec![Duration::from_secs(3600)]);
+
+    let clock_short = FakeClock::new();
+    let server_short = Server::start(Arc::clone(&clock_short));
+    server_short.reply(Reply::new(429));
+    server_short.reply(Reply::new(200));
+    let mut quick = client(&server_short, Arc::clone(&clock_short));
+    quick.retry_mut().rate_limit_wait = Duration::from_millis(50);
+    quick.get("/x").send().await.expect("a 200 after the wait");
+    assert_eq!(clock_short.sleeps(), vec![Duration::from_millis(50)]);
+}
+
+#[tokio::test]
+async fn a_401_goes_through_the_hook_once_and_the_request_is_sent_again() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    server.reply(Reply::new(200));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let hook_calls = Arc::clone(&calls);
+    client.on_unauthorized(move |client| {
+        assert_eq!(client.cookie().as_deref(), Some("auth=old"));
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        client.set_cookie("auth=new");
+        Box::pin(async { Ok(()) })
+    });
+
+    client
+        .get("/x")
+        .send()
+        .await
+        .expect("the second try succeeds");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let hits = server.hits();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].header("cookie"), Some("auth=old"));
+    assert_eq!(hits[1].header("cookie"), Some("auth=new"));
+}
+
+#[tokio::test]
+async fn a_401_without_a_cookie_is_not_logged_in_again() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut client = Client::builder()
+        .base_url(server.base_url())
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let hook_calls = Arc::clone(&calls);
+    client.on_unauthorized(move |_| {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    });
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(server.hits().len(), 1);
+}
+
+#[tokio::test]
+async fn a_401_is_retried_only_once() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let hook_calls = Arc::clone(&calls);
+    client.on_unauthorized(move |client| {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        client.set_cookie("auth=still-old");
+        Box::pin(async { Ok(()) })
+    });
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.hits().len(), 2);
+}
+
+#[tokio::test]
+async fn another_status_is_an_error_without_a_retry() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(404).body(r#"{"error":{"message":"not found"}}"#));
+
+    let error = client(&server, Arc::clone(&clock))
+        .get("/users/nobody")
+        .send()
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status(), Some(404));
+    let api = error.api().expect("an API error");
+    assert_eq!(api.url, format!("{}/users/nobody", server.base_url()));
+    assert!(api.text().contains("not found"));
+    assert_eq!(server.hits().len(), 1);
+    assert!(clock.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn the_request_reaches_the_server_as_it_was_built() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .user_agent("reqwest-toolkit-tests/1.0")
+        .header("X-Platform", "standalonewindows")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+
+    client
+        .post("/avatars")
+        .query("n", "100")
+        .query("search", "a b")
+        .header("X-Test", "1")
+        .json(&serde_json::json!({ "name": "x" }))
+        .send()
+        .await
+        .expect("a 200");
+    client
+        .post("/auth/user")
+        .form([("username", "a b"), ("password", "p&q")])
+        .send()
+        .await
+        .expect("a 200");
+
+    let hits = server.hits();
+    assert_eq!(hits.len(), 2);
+    let json = &hits[0];
+    assert_eq!(json.method, "POST");
+    assert_eq!(json.path, "/avatars?n=100&search=a%20b");
+    assert_eq!(json.header("x-platform"), Some("standalonewindows"));
+    assert_eq!(json.header("x-test"), Some("1"));
+    assert_eq!(json.header("user-agent"), Some("reqwest-toolkit-tests/1.0"));
+    assert_eq!(json.header("content-type"), Some("application/json"));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.body).unwrap(),
+        serde_json::json!({ "name": "x" })
+    );
+    let form = &hits[1];
+    assert_eq!(
+        form.header("content-type"),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(form.body, b"username=a%20b&password=p%26q");
+}
+
+#[tokio::test]
+async fn the_headers_and_the_cookie_stay_with_the_api() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=secret")
+        .header("X-Client-Version", "1.0")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+
+    client.get("/x").send().await.expect("a 200");
+    // A full URL to another host (`localhost` is not `127.0.0.1` as a string): the cookie
+    // and the SDK headers must not go there, the request's own header does.
+    let elsewhere = server.base_url().replace("127.0.0.1", "localhost");
+    client
+        .get(format!("{elsewhere}/elsewhere"))
+        .header("X-Test", "1")
+        .send()
+        .await
+        .expect("a 200");
+
+    let hits = server.hits();
+    assert_eq!(hits[0].header("cookie"), Some("auth=secret"));
+    assert_eq!(hits[0].header("x-client-version"), Some("1.0"));
+    assert_eq!(hits[1].header("cookie"), None);
+    assert_eq!(hits[1].header("x-client-version"), None);
+    assert_eq!(hits[1].header("x-test"), Some("1"));
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed_so_credentials_stay_with_the_api() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let elsewhere = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(302).header("Location", format!("{}/elsewhere", elsewhere.base_url())));
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=secret")
+        .header("X-Client-Version", "1.0")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+
+    let error = client.get("/redirect").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(302));
+    assert_eq!(server.hits().len(), 1);
+    assert!(
+        elsewhere.hits().is_empty(),
+        "the redirect target must not be reached, or it would get the credentials"
+    );
+}
+
+#[tokio::test]
+async fn the_defaults_are_the_ones_documented() {
+    let policy = RetryPolicy::default();
+    assert_eq!(policy.max_attempts, 3);
+    assert_eq!(policy.base_delay, Duration::from_millis(500));
+    assert_eq!(policy.max_delay, Duration::from_secs(30));
+    assert!((policy.multiplier - 2.0).abs() < f64::EPSILON);
+    assert!(policy.jitter);
+    assert_eq!(policy.rate_limit_wait, Duration::from_secs(3600));
+    assert_eq!(policy.rate_limit_tries, 5);
+    assert_eq!(policy.retry_after_margin, Duration::from_secs(5));
+    assert_eq!(policy.retry_after_max, Duration::from_secs(86_400));
+    assert_eq!(RequestInterval::default().min_interval, Duration::ZERO);
+    assert!(!RequestInterval::default().is_enabled());
+
+    let client = Client::builder().build();
+    assert_eq!(
+        client.base_url(),
+        "",
+        "a client without a base URL sends full URLs only"
+    );
+    assert!(matches!(
+        client.get("/users/me").send().await,
+        Err(Error::Url(_))
+    ));
+    let client = Client::builder()
+        .base_url("https://api.example.test/api/1")
+        .build();
+    assert_eq!(client.base_url(), "https://api.example.test/api/1");
+    assert_eq!(
+        client.user_agent(),
+        format!("reqwest-toolkit/{}", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(matches!(
+        client.get("users/me").send().await,
+        Err(Error::Url(_))
+    ));
+}

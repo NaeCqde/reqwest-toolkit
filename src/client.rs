@@ -1,0 +1,898 @@
+//! The client: its settings, its request builder, and the loop that retries.
+
+use crate::clock::{Clock, SystemClock};
+use crate::error::{ApiError, Error};
+use crate::interval::RequestInterval;
+use crate::retry::{describe_wait, RetryPolicy};
+use http::{HeaderMap, Method};
+use serde::Serialize;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long connecting and the TLS handshake get, unless [`ClientBuilder::connect_timeout`]
+/// says otherwise.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long reading from (or writing to) a connection may stall, unless
+/// [`ClientBuilder::read_timeout`] says otherwise. It is not a whole-request limit, so a
+/// large upload or download is not cut off as long as it keeps moving.
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `user_agent` of a client that was not given one: `reqwest-toolkit/<version>`.
+#[must_use]
+pub fn default_user_agent() -> String {
+    format!("reqwest-toolkit/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// A hook that is called when a request was answered 401 (the session ended), to log in
+/// again before the request is sent once more.
+///
+/// It returns a boxed future, so it can wait on IO of its own (a login request) while the
+/// client holds it as a `dyn` value.
+pub type UnauthorizedHook = dyn for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
+    + Send
+    + Sync
+    + 'static;
+
+/// Where the client tells what it waits for.
+pub type Notifier = dyn Fn(&str) + Send + Sync + 'static;
+
+/// A client of one REST API.
+///
+/// One client is one session: it holds the `Cookie` header, the headers every request
+/// carries, the retry policy, the request interval and the clock. Requests are made through the
+/// builders of [`Client::get`] and friends, which end in `.send().await`.
+///
+/// ```
+/// use std::time::Duration;
+/// use reqwest_toolkit::Client;
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let mut client = Client::builder()
+///     .user_agent("my-app/1.0")
+///     .cookie("auth=...")
+///     .build();
+/// client.retry_mut().rate_limit_wait = Duration::from_secs(60);
+/// // client.get("/users/me").send().await?;
+/// # }
+/// ```
+pub struct Client {
+    base_url: String,
+    user_agent: String,
+    http: reqwest::Client,
+    cookie: Mutex<Option<String>>,
+    headers: Vec<(String, String)>,
+    retry: RetryPolicy,
+    interval: RequestInterval,
+    last_request: Mutex<Option<Instant>>,
+    clock: Arc<dyn Clock>,
+    hook: Option<Arc<UnauthorizedHook>>,
+    notifier: Arc<Notifier>,
+    in_relogin: AtomicBool,
+}
+
+impl Client {
+    /// A builder with every default in place.
+    #[must_use]
+    pub fn builder() -> ClientBuilder {
+        ClientBuilder::default()
+    }
+
+    /// The base URL requests are made against, without a trailing `/`; empty when the
+    /// builder was not given one, and then only a full URL can be sent.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The `User-Agent` every request carries.
+    #[must_use]
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    /// The cookie every request to the API carries (`auth=...`), if there is one.
+    #[must_use]
+    pub fn cookie(&self) -> Option<String> {
+        self.cookie
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sets the cookie requests carry, typically the `auth` cookie of a login.
+    ///
+    /// Takes `&self` on purpose: an [`UnauthorizedHook`] gets the client by reference and
+    /// puts the cookie of the new session here before the request is sent again.
+    pub fn set_cookie(&self, cookie: impl Into<String>) {
+        let cookie = cookie.into();
+        *self.cookie.lock().unwrap_or_else(|e| e.into_inner()) = if cookie.is_empty() {
+            None
+        } else {
+            Some(cookie)
+        };
+    }
+
+    /// Drops the cookie, so requests go out as an anonymous visitor.
+    pub fn clear_cookie(&self) {
+        *self.cookie.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Adds (or replaces) a header every request carries (`X-Client-Version`, ...).
+    pub fn set_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        let value = value.into();
+        if let Some(existing) = self.headers.iter_mut().find(|(n, _)| *n == name) {
+            existing.1 = value;
+        } else {
+            self.headers.push((name, value));
+        }
+    }
+
+    /// The retry policy: what is waited and how often.
+    #[must_use]
+    pub fn retry(&self) -> &RetryPolicy {
+        &self.retry
+    }
+
+    /// Changes the retry policy; the next request uses the new one.
+    pub fn retry_mut(&mut self) -> &mut RetryPolicy {
+        &mut self.retry
+    }
+
+    /// The interval between this client's requests.
+    #[must_use]
+    pub fn interval(&self) -> RequestInterval {
+        self.interval
+    }
+
+    /// Changes the interval; the next request uses the new one.
+    pub fn interval_mut(&mut self) -> &mut RequestInterval {
+        &mut self.interval
+    }
+
+    /// The clock waits go through (the real one unless a test replaced it).
+    #[must_use]
+    pub fn clock(&self) -> &dyn Clock {
+        self.clock.as_ref()
+    }
+
+    /// Sets what happens when a request was answered 401: log in again here, and the
+    /// request is sent once more with the cookie that was put on this client.
+    ///
+    /// It is called at most once per request, and never for a 401 to a request that is
+    /// itself made from inside the hook (that 401 is the hook's own answer). Without a
+    /// hook, a 401 is an [`Error::Api`] like any other status.
+    pub fn on_unauthorized<F>(&mut self, hook: F)
+    where
+        F: for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hook = Some(Arc::new(hook));
+    }
+
+    /// Sets where waits are reported (never waits that are not taken).
+    pub fn set_notifier<F>(&mut self, notifier: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.notifier = Arc::new(notifier);
+    }
+
+    /// The absolute URL of an API path: `/users/me` against the base URL; a full URL is
+    /// used as it is.
+    ///
+    /// # Errors
+    ///
+    /// A path that does not start with `/` (or with `http://` / `https://`) is an
+    /// [`Error::Url`].
+    pub fn url(&self, path: &str) -> Result<String, Error> {
+        if path.starts_with("https://") || path.starts_with("http://") {
+            Ok(path.to_string())
+        } else if self.base_url.is_empty() {
+            Err(Error::Url(
+                "the client has no base URL: give one with ClientBuilder::base_url".to_owned(),
+            ))
+        } else if path.starts_with('/') {
+            Ok(format!("{}{}", self.base_url, path))
+        } else {
+            Err(Error::Url(format!(
+                "an API path has to start with / (like /users/me): {path}"
+            )))
+        }
+    }
+
+    /// Sends a GET to `path` (`/users/me`).
+    pub fn get(&self, path: impl Into<String>) -> Request<'_> {
+        Request::new(self, Method::GET, path.into())
+    }
+
+    /// Sends a POST to `path`, with a body from [`Request::json`], [`Request::form`] or
+    /// [`Request::body`].
+    pub fn post(&self, path: impl Into<String>) -> Request<'_> {
+        Request::new(self, Method::POST, path.into())
+    }
+
+    /// Sends a PUT to `path`, with a body from [`Request::json`], [`Request::form`] or
+    /// [`Request::body`].
+    pub fn put(&self, path: impl Into<String>) -> Request<'_> {
+        Request::new(self, Method::PUT, path.into())
+    }
+
+    /// Sends a PATCH to `path`, with a body from [`Request::json`], [`Request::form`] or
+    /// [`Request::body`].
+    pub fn patch(&self, path: impl Into<String>) -> Request<'_> {
+        Request::new(self, Method::PATCH, path.into())
+    }
+
+    /// Sends a DELETE to `path`.
+    pub fn delete(&self, path: impl Into<String>) -> Request<'_> {
+        Request::new(self, Method::DELETE, path.into())
+    }
+
+    /// Waits out the interval of this client, then records the request: called right
+    /// before every attempt goes out.
+    async fn wait_for_interval(&self) {
+        let min = self.interval.min_interval;
+        let wait = {
+            let last = *self.last_request.lock().unwrap_or_else(|e| e.into_inner());
+            match last {
+                Some(last) => {
+                    let elapsed = self.clock.now().saturating_duration_since(last);
+                    (elapsed < min).then(|| min - elapsed)
+                }
+                None => None,
+            }
+        };
+        if let Some(wait) = wait {
+            self.clock.sleep(wait).await;
+        }
+        *self.last_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.clock.now());
+    }
+
+    /// Tells one wait (through the notifier the client was given).
+    fn notice(&self, message: &str) {
+        (self.notifier)(message);
+    }
+
+    /// Sends the request, waiting and sending it again as the policy says.
+    async fn execute(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        payload: Option<&Payload>,
+        timeout: Option<Duration>,
+    ) -> Result<Response, Error> {
+        let policy = self.retry.clone();
+        let max_attempts = policy.max_attempts.max(1);
+        // Attempts spent on 5xx and communication errors, and waits spent on 429, are counted apart.
+        let mut retries = 0u32;
+        let mut waited_429 = 0u32;
+        let mut relogged = false;
+        loop {
+            self.wait_for_interval().await;
+            let cookie = self.cookie().unwrap_or_default();
+            match self
+                .send_once(&method, url, headers, payload, timeout, &cookie)
+                .await
+            {
+                Ok((status, headers, body)) if (200..300).contains(&status) => {
+                    return Ok(Response {
+                        status,
+                        headers,
+                        body,
+                    });
+                }
+                Ok((status, headers, body)) => {
+                    // A 429 is waited out: what Retry-After says (with a margin), otherwise the
+                    // configured wait. Zero waits means a 429 is an error at once.
+                    if status == 429
+                        && !policy.rate_limit_wait.is_zero()
+                        && waited_429 < policy.rate_limit_tries
+                    {
+                        waited_429 += 1;
+                        let said = policy.retry_after(&headers);
+                        let wait = said.unwrap_or(policy.rate_limit_wait);
+                        self.notice(&format!(
+                            "the server answered 429 (too many requests) to {url}: waiting {} before trying again ({}/{}){}",
+                            describe_wait(wait),
+                            waited_429,
+                            policy.rate_limit_tries,
+                            if said.is_some() {
+                                " as the answer says (Retry-After)"
+                            } else {
+                                ""
+                            }
+                        ));
+                        self.clock.sleep(wait).await;
+                        continue;
+                    }
+                    // The session ended: log in again (through the hook) and send once more.
+                    // A 401 to a request the hook itself makes is the hook's own answer, and a
+                    // request that carried no cookie cannot have had a session to renew.
+                    if status == 401
+                        && !relogged
+                        && !cookie.is_empty()
+                        && !self.in_relogin.load(Ordering::SeqCst)
+                    {
+                        if let Some(hook) = self.hook.clone() {
+                            relogged = true;
+                            self.in_relogin.store(true, Ordering::SeqCst);
+                            let outcome = hook(self).await;
+                            self.in_relogin.store(false, Ordering::SeqCst);
+                            outcome?;
+                            continue;
+                        }
+                    }
+                    if (500..600).contains(&status) && retries + 1 < max_attempts {
+                        retries += 1;
+                        let wait = policy.backoff(retries);
+                        self.notice(&format!(
+                            "the server answered {status} to {url}: waiting {} before trying again ({}/{})",
+                            describe_wait(wait),
+                            retries + 1,
+                            max_attempts
+                        ));
+                        self.clock.sleep(wait).await;
+                        continue;
+                    }
+                    return Err(Error::Api(ApiError {
+                        status,
+                        url: url.to_string(),
+                        body,
+                    }));
+                }
+                Err(error) => {
+                    if retries + 1 < max_attempts {
+                        retries += 1;
+                        let wait = policy.backoff(retries);
+                        self.notice(&format!(
+                            "the request to {url} failed ({}): waiting {} before trying again ({}/{})",
+                            error,
+                            describe_wait(wait),
+                            retries + 1,
+                            max_attempts
+                        ));
+                        self.clock.sleep(wait).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// One attempt: builds the request afresh and reads the whole answer.
+    async fn send_once(
+        &self,
+        method: &Method,
+        url: &str,
+        extra: &[(String, String)],
+        payload: Option<&Payload>,
+        timeout: Option<Duration>,
+        cookie: &str,
+    ) -> Result<(u16, HeaderMap, Vec<u8>), Error> {
+        let target = reqwest::Url::parse(url)
+            .map_err(|e| Error::Url(format!("the request for {url} could not be built: {e}")))?;
+        let mut headers = HeaderMap::new();
+        header(&mut headers, "User-Agent", self.user_agent.as_str(), url)?;
+        header(&mut headers, "Accept", "application/json", url)?;
+        // The cookie and the headers are credentials: they go to the API only, never to
+        // another origin a full URL points at (an upload target, say), and never over a
+        // downgraded scheme.
+        let ours = same_origin(url, &self.base_url);
+        if ours {
+            for (name, value) in self.headers.iter().chain(extra) {
+                header(&mut headers, name, value, url)?;
+            }
+            if !cookie.is_empty() {
+                header(&mut headers, "Cookie", cookie, url)?;
+            }
+        } else {
+            for (name, value) in extra {
+                header(&mut headers, name, value, url)?;
+            }
+        }
+        let body = payload.map(|p| p.bytes.clone()).unwrap_or_default();
+        if let Some(content_type) = payload.and_then(|p| p.content_type) {
+            header(&mut headers, "Content-Type", content_type, url)?;
+        }
+        let mut builder = self
+            .http
+            .request(method.clone(), target)
+            .headers(headers)
+            .body(body);
+        // `ureq` had a connect/send/recv timeout apart; `reqwest` has one limit for the whole
+        // request (connect and TLS included), so a per-request override is applied here.
+        if let Some(timeout) = timeout {
+            builder = builder.timeout(timeout);
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Error::Transport(format!("the answer of {url} broke off: {e}")))?
+            .to_vec();
+        Ok((status, headers, body))
+    }
+}
+
+/// Builds a [`Client`]: see [`Client::builder`].
+pub struct ClientBuilder {
+    base_url: String,
+    user_agent: String,
+    cookie: Option<String>,
+    headers: Vec<(String, String)>,
+    retry: RetryPolicy,
+    interval: RequestInterval,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    clock: Arc<dyn Clock>,
+    notifier: Arc<Notifier>,
+}
+
+impl Default for ClientBuilder {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            user_agent: default_user_agent(),
+            cookie: None,
+            headers: Vec::new(),
+            retry: RetryPolicy::default(),
+            interval: RequestInterval::default(),
+            connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+            read_timeout: Some(DEFAULT_READ_TIMEOUT),
+            clock: Arc::new(SystemClock),
+            notifier: Arc::new(|message: &str| eprintln!("{message}")),
+        }
+    }
+}
+
+impl ClientBuilder {
+    /// The API the client goes to. A trailing `/` is dropped. Without one, a client can only
+    /// be given full URLs.
+    #[must_use]
+    pub fn base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// The `User-Agent` every request carries (default: [`default_user_agent`]).
+    #[must_use]
+    pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = user_agent.into();
+        self
+    }
+
+    /// The cookie every request to the API carries (`auth=...`).
+    #[must_use]
+    pub fn cookie(mut self, cookie: impl Into<String>) -> Self {
+        self.cookie = Some(cookie.into());
+        self
+    }
+
+    /// Adds a header every request carries (`X-Client-Version`, ...).
+    #[must_use]
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// The retry policy (default: [`RetryPolicy::default`]).
+    #[must_use]
+    pub fn retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    /// The interval between this client's requests (default: none).
+    #[must_use]
+    pub fn interval(mut self, interval: RequestInterval) -> Self {
+        self.interval = interval;
+        self
+    }
+
+    /// How long connecting and the TLS handshake get (`None`: no limit).
+    #[must_use]
+    pub fn connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// How long a read or a write of the body may stall (`None`: no limit).
+    #[must_use]
+    pub fn read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
+    /// The clock waits go through (default: [`SystemClock`]; a test passes a clock that
+    /// moves without waiting).
+    #[must_use]
+    pub fn clock(mut self, clock: impl Clock + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Where waits are reported (default: a line on stderr per wait).
+    #[must_use]
+    pub fn notifier(mut self, notifier: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.notifier = Arc::new(notifier);
+        self
+    }
+
+    /// Reports no waits at all.
+    #[must_use]
+    pub fn quiet(self) -> Self {
+        self.notifier(|_| {})
+    }
+
+    /// Makes the client.
+    ///
+    /// # Panics
+    ///
+    /// When the HTTP client cannot be built at all (a broken TLS backend), which is not a
+    /// condition a caller can do anything about.
+    #[must_use]
+    pub fn build(self) -> Client {
+        let base_url = self.base_url.trim_end_matches('/').to_string();
+        let mut builder = reqwest::Client::builder()
+            // Redirects are not followed: the headers travel with the request, and a
+            // redirect is stripped of `Authorization` and `Cookie` only, so following one to
+            // another host would leak them. A 3xx is an `Error::Api` like any
+            // other status. No status is turned into an error either: that is what
+            // `error_for_status` would do, and the client never calls it.
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(timeout) = self.connect_timeout {
+            builder = builder.connect_timeout(timeout);
+        }
+        if let Some(timeout) = self.read_timeout {
+            builder = builder.read_timeout(timeout);
+        }
+        let http = builder.build().expect("the HTTP client could not be built");
+        Client {
+            base_url,
+            user_agent: self.user_agent,
+            http,
+            cookie: Mutex::new(self.cookie.filter(|c| !c.is_empty())),
+            headers: self.headers,
+            retry: self.retry,
+            interval: self.interval,
+            last_request: Mutex::new(None),
+            clock: self.clock,
+            hook: None,
+            notifier: self.notifier,
+            in_relogin: AtomicBool::new(false),
+        }
+    }
+}
+
+/// The body of a request, as it is sent (and sent again on a retry).
+struct Payload {
+    bytes: Vec<u8>,
+    content_type: Option<&'static str>,
+}
+
+/// What goes into the body of a [`Request`].
+enum Body {
+    /// JSON, serialized when the request is sent.
+    Json(Result<Vec<u8>, String>),
+    /// URL-encoded form fields, encoded when the request is sent.
+    Form(Vec<(String, String)>),
+    /// Bytes as they are.
+    Bytes(Vec<u8>),
+}
+
+/// One request of a [`Client`]: build it, then [`send`](Request::send).
+#[must_use = "a request does nothing until it is sent"]
+pub struct Request<'a> {
+    client: &'a Client,
+    method: Method,
+    path: String,
+    query: Vec<(String, String)>,
+    headers: Vec<(String, String)>,
+    body: Option<Body>,
+    timeout: Option<Duration>,
+}
+
+impl<'a> Request<'a> {
+    fn new(client: &'a Client, method: Method, path: String) -> Self {
+        Self {
+            client,
+            method,
+            path,
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: None,
+            timeout: None,
+        }
+    }
+
+    /// Adds a query parameter (`?n=100`).
+    pub fn query(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.query.push((name.into(), value.into()));
+        self
+    }
+
+    /// Adds a header, for this request only.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Sends `value` as JSON (`Content-Type: application/json`).
+    pub fn json<T: Serialize>(mut self, value: &T) -> Self {
+        self.body =
+            Some(Body::Json(serde_json::to_vec(value).map_err(|e| {
+                format!("the JSON body could not be made: {e}")
+            })));
+        self
+    }
+
+    /// Sends URL-encoded form fields (`Content-Type: application/x-www-form-urlencoded`).
+    pub fn form<I, K, V>(mut self, fields: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.body = Some(Body::Form(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        ));
+        self
+    }
+
+    /// Sends `bytes` as they are (the caller sets the `Content-Type` with
+    /// [`header`](Self::header) when it matters).
+    pub fn body(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.body = Some(Body::Bytes(bytes.into()));
+        self
+    }
+
+    /// Overrides the connect and body timeouts of this request (not a whole-request limit;
+    /// a large body that keeps moving is not cut off).
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Sends the request and reads the whole answer.
+    ///
+    /// A 429 is waited out and sent again as [`RetryPolicy`] says; a 5xx and a
+    /// communication error are retried with a backoff; a 401 goes through the
+    /// [`UnauthorizedHook`](Client::on_unauthorized), if there is one, for one more try.
+    /// Any other non-2xx status is an [`Error::Api`] carrying status, URL and body.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Api`] when the API answered with a status the client does not accept,
+    /// [`Error::Transport`] when no answer was read, [`Error::Url`] for a path that is not
+    /// one, [`Error::Body`] when the body could not be made.
+    pub async fn send(self) -> Result<Response, Error> {
+        let payload = match self.body {
+            None => None,
+            Some(Body::Json(bytes)) => Some(Payload {
+                bytes: bytes.map_err(Error::Body)?,
+                content_type: Some("application/json"),
+            }),
+            Some(Body::Form(fields)) => Some(Payload {
+                bytes: form_encode(&fields).into_bytes(),
+                content_type: Some("application/x-www-form-urlencoded"),
+            }),
+            Some(Body::Bytes(bytes)) => Some(Payload {
+                bytes,
+                content_type: None,
+            }),
+        };
+        let url = build_url(self.client.url(&self.path)?, &self.query);
+        self.client
+            .execute(
+                self.method,
+                &url,
+                &self.headers,
+                payload.as_ref(),
+                self.timeout,
+            )
+            .await
+    }
+}
+
+/// A whole answer of the API, for a request that succeeded (2xx).
+#[derive(Debug, Clone)]
+pub struct Response {
+    /// The status (2xx).
+    pub status: u16,
+    /// The headers of the answer.
+    pub headers: HeaderMap,
+    /// The body, as it came.
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// Whether the status is a 2xx.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The body as text (invalid UTF-8 replaced).
+    #[must_use]
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    /// The body read as JSON.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Body`] when the body is not JSON for `T`.
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, Error> {
+        serde_json::from_slice(&self.body)
+            .map_err(|e| Error::Body(format!("the answer is not the JSON expected: {e}")))
+    }
+}
+
+/// Adds one header to `headers`, or says which one could not be made.
+fn header(headers: &mut HeaderMap, name: &str, value: &str, url: &str) -> Result<(), Error> {
+    let name = http::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|e| Error::Url(format!("the request for {url} could not be built: {e}")))?;
+    let value = http::header::HeaderValue::from_str(value)
+        .map_err(|e| Error::Url(format!("the request for {url} could not be built: {e}")))?;
+    headers.append(name, value);
+    Ok(())
+}
+
+/// The scheme and the authority (host with its port) of an absolute URL.
+fn origin_of(url: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some((scheme, &rest[..end]))
+}
+
+/// Whether `url` is on the same origin (scheme and authority) as `base`.
+///
+/// Credentials (the cookie and the headers) are only sent when this is true, so neither
+/// another host nor a downgrade from `https` to `http` gets them.
+fn same_origin(url: &str, base: &str) -> bool {
+    match (origin_of(url), origin_of(base)) {
+        (Some((url_scheme, url_authority)), Some((base_scheme, base_authority))) => {
+            url_scheme.eq_ignore_ascii_case(base_scheme)
+                && url_authority.eq_ignore_ascii_case(base_authority)
+        }
+        _ => false,
+    }
+}
+
+/// The URL with the query appended (`base` may already have a `?`).
+fn build_url(base: String, query: &[(String, String)]) -> String {
+    if query.is_empty() {
+        return base;
+    }
+    let mut url = base;
+    url.push(if url.contains('?') { '&' } else { '?' });
+    for (index, (name, value)) in query.iter().enumerate() {
+        if index > 0 {
+            url.push('&');
+        }
+        url.push_str(&encode(name));
+        url.push('=');
+        url.push_str(&encode(value));
+    }
+    url
+}
+
+/// Percent-encodes everything but the unreserved characters (a space becomes `%20`).
+fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// URL-encodes form fields: `name=value` joined with `&`, both sides percent-encoded.
+fn form_encode(fields: &[(String, String)]) -> String {
+    fields
+        .iter()
+        .map(|(name, value)| format!("{}={}", encode(name), encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_origin_of_the_api_gets_the_credentials() {
+        assert!(same_origin(
+            "https://api.example.test/api/1/users/me",
+            "https://api.example.test/api/1"
+        ));
+        assert!(same_origin(
+            "https://API.EXAMPLE.TEST/x",
+            "https://api.example.test/api/1"
+        ));
+        assert!(
+            !same_origin(
+                "http://api.example.test/x",
+                "https://api.example.test/api/1"
+            ),
+            "a downgrade to http must not get the session"
+        );
+        assert!(!same_origin(
+            "https://api.example.test.evil.test/x",
+            "https://api.example.test/api/1"
+        ));
+        assert!(!same_origin(
+            "https://api.example.test:443/x",
+            "https://api.example.test/api/1"
+        ));
+        assert!(!same_origin("/users/me", "https://api.example.test/api/1"));
+    }
+
+    #[test]
+    fn the_query_is_appended_and_encoded() {
+        assert_eq!(build_url("/x".to_string(), &[]), "/x");
+        assert_eq!(
+            build_url(
+                "https://example.test/x".to_string(),
+                &[("search".to_string(), "a b&c".to_string())]
+            ),
+            "https://example.test/x?search=a%20b%26c"
+        );
+        assert_eq!(
+            build_url(
+                "/x?y=1".to_string(),
+                &[("n".to_string(), "100".to_string())]
+            ),
+            "/x?y=1&n=100"
+        );
+    }
+
+    #[test]
+    fn a_path_has_to_start_with_a_slash() {
+        let client = Client::builder()
+            .base_url("https://example.test/api/1/")
+            .build();
+        assert_eq!(client.base_url(), "https://example.test/api/1");
+        assert_eq!(
+            client.url("/users/me").unwrap(),
+            "https://example.test/api/1/users/me"
+        );
+        assert!(matches!(client.url("users/me"), Err(Error::Url(_))));
+        assert_eq!(client.user_agent(), default_user_agent());
+    }
+
+    #[test]
+    fn form_fields_are_url_encoded() {
+        let fields = vec![
+            ("username".to_string(), "a b".to_string()),
+            ("password".to_string(), "x/y".to_string()),
+        ];
+        assert_eq!(form_encode(&fields), "username=a%20b&password=x%2Fy");
+    }
+}
