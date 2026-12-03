@@ -63,9 +63,11 @@ pub enum Unauthorized {
 
 /// A hook and the hosts it is for.
 struct Hook {
-    /// `["*"]` for any host, `"api.example.test"` for one, `".example.test"` for a domain and
-    /// its subdomains. Compared with the host of the URL that was answered 401.
-    domains: Vec<String>,
+    /// What the caller passed to `on_unauthorized_for`, parsed: `*` is everybody, an entry
+    /// that starts with `.` or `*.` is a domain and everything under it, and anything else is
+    /// one host exactly — an IP, a name with no dot (`http://api/` in a compose network), or a
+    /// fully qualified name. A `host:port`, a URL and a `[::1]` form are accepted as well.
+    domains: Vec<Domain>,
     run: Arc<UnauthorizedHook>,
 }
 
@@ -74,26 +76,73 @@ impl Hook {
     fn applies_to(&self, host: Option<&str>) -> bool {
         match host {
             None => false,
-            Some(host) => self
-                .domains
-                .iter()
-                .any(|domain| domain_matches(domain, host)),
+            Some(host) => self.domains.iter().any(|domain| domain.matches(host)),
         }
     }
 }
 
-/// Whether `host` is what `domain` names: `*` is everybody, `.example.test` is the domain
-/// itself and everything under it, anything else is exactly that host.
-fn domain_matches(domain: &str, host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let domain = domain.to_ascii_lowercase();
-    if domain == "*" {
-        return true;
+/// What one entry of `on_unauthorized_for` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Domain {
+    /// `*`: every host.
+    Any,
+    /// One host, matched exactly. An IP is this (a `127.0.0.1` entry never matches
+    /// `127.0.0.2`), and so is a name with no dot in it, which is what a Docker service is
+    /// called (`http://api:8080/` has the host `api`).
+    Host(String),
+    /// A domain and everything under it: `.example.test` or `*.example.test`.
+    Suffix(String),
+}
+
+impl Domain {
+    /// Reads one entry: `*`, a domain (`.example.test`, `*.example.test`), or one host, which
+    /// may be written as a `host:port`, as a URL or with the brackets of an IPv6 address.
+    fn parse(entry: &str) -> Self {
+        let entry = entry.trim();
+        if entry == "*" {
+            return Self::Any;
+        }
+        if let Some(rest) = entry.strip_prefix("*.") {
+            return Self::Suffix(host_only(rest));
+        }
+        if let Some(rest) = entry.strip_prefix('.') {
+            return Self::Suffix(host_only(rest));
+        }
+        Self::Host(host_only(entry))
     }
-    if let Some(suffix) = domain.strip_prefix('.') {
-        return host == suffix || host.ends_with(&format!(".{suffix}"));
+
+    /// Whether this entry is for `host` (already lower case, as [`host_of`] returns it).
+    fn matches(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        match self {
+            Self::Any => true,
+            Self::Host(this) => host == *this,
+            Self::Suffix(suffix) => host == *suffix || host.ends_with(&format!(".{suffix}")),
+        }
     }
-    host == domain
+}
+
+/// The host an entry names: its URL's host when it is a URL, otherwise the entry itself with a
+/// port and the brackets of an IPv6 address taken off, in lower case.
+fn host_only(entry: &str) -> String {
+    let entry = entry.trim();
+    let host = if entry.contains("://") {
+        host_of(entry).unwrap_or_default()
+    } else {
+        entry.to_string()
+    };
+    // `[::1]` and `[::1]:8080` say the host, not the brackets.
+    let host = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((inside, _)) => inside.to_string(),
+        None => host,
+    };
+    // A bare IPv6 address has several colons and no port after it.
+    let host = if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or_default().to_string()
+    } else {
+        host
+    };
+    host.trim().to_ascii_lowercase()
 }
 
 /// The host of an absolute URL, in lower case.
@@ -261,9 +310,12 @@ impl Client {
     }
 
     /// Like [`on_unauthorized`](Self::on_unauthorized), but only for a 401 from these hosts:
-    /// `"api.example.test"` for one, `".example.test"` for a domain and its subdomains, `"*"`
-    /// for anybody. A 401 from another host is [`Error::Unauthorized`] and the hook is not
-    /// run, so a hook that logs in to one API is not run because another host answered 401.
+    /// `"*"` for anybody, `".example.test"` or `"*.example.test"` for a domain and its
+    /// subdomains, and anything else for exactly that host — `"api.example.test"`, an IP
+    /// (`"127.0.0.1"`, `"[::1]"`), or the name of a service with no dot in it
+    /// (`"http://api:8080/"`, `"api"`). A 401 from another host — or when no hook was set at
+    /// all — is [`Error::Unauthorized`] and the hook is not run, so a hook that logs in to one
+    /// API is not run because another host answered 401.
     pub fn on_unauthorized_for<I, S, F>(&mut self, domains: I, hook: F)
     where
         I: IntoIterator<Item = S>,
@@ -274,7 +326,10 @@ impl Client {
             + 'static,
     {
         self.hook = Some(Hook {
-            domains: domains.into_iter().map(Into::into).collect(),
+            domains: domains
+                .into_iter()
+                .map(|domain| Domain::parse(&domain.into()))
+                .collect(),
             run: Arc::new(hook),
         });
     }
@@ -698,9 +753,11 @@ impl ClientBuilder {
         self.on_unauthorized_for(["*"], hook)
     }
 
-    /// The hook for a 401, but only for these hosts: `"api.example.test"` for one,
-    /// `".example.test"` for a domain and its subdomains, `"*"` for anybody. A 401 from
-    /// another host is [`Error::Unauthorized`] and the hook is not run.
+    /// The hook for a 401, but only for these hosts: `"*"` for anybody, `".example.test"` or
+    /// `"*.example.test"` for a domain and its subdomains, and anything else for exactly that
+    /// host (an IP, a name with no dot in it such as a Docker service, a fully qualified
+    /// name). A `host:port` and a whole URL are accepted too. A 401 from another host, or a
+    /// 401 with no hook set, is [`Error::Unauthorized`] and the hook is not run.
     #[must_use]
     pub fn on_unauthorized_for<I, S, F>(mut self, domains: I, hook: F) -> Self
     where
@@ -712,7 +769,10 @@ impl ClientBuilder {
             + 'static,
     {
         self.hook = Some(Hook {
-            domains: domains.into_iter().map(Into::into).collect(),
+            domains: domains
+                .into_iter()
+                .map(|domain| Domain::parse(&domain.into()))
+                .collect(),
             run: Arc::new(hook),
         });
         self
@@ -1084,28 +1144,91 @@ mod tests {
 mod domain_tests {
     use super::*;
 
+    fn matches(entry: &str, host: &str) -> bool {
+        Domain::parse(entry).matches(host)
+    }
+
     #[test]
     fn a_domain_matches_itself_and_its_subdomains() {
-        assert!(domain_matches(".example.test", "example.test"));
-        assert!(domain_matches(".example.test", "api.example.test"));
-        assert!(domain_matches(".example.test", "a.b.example.test"));
-        assert!(domain_matches(".example.test", "API.Example.Test"));
-        assert!(!domain_matches(".example.test", "notexample.test"));
-        assert!(!domain_matches(".example.test", "example.test.evil"));
+        assert!(matches(".example.test", "example.test"));
+        assert!(matches(".example.test", "api.example.test"));
+        assert!(matches(".example.test", "a.b.example.test"));
+        assert!(matches(".example.test", "API.Example.Test"));
+        assert!(!matches(".example.test", "notexample.test"));
+        assert!(!matches(".example.test", "example.test.evil"));
+    }
+
+    #[test]
+    fn a_starred_domain_is_the_same_as_a_dotted_one() {
+        assert_eq!(
+            Domain::parse("*.example.test"),
+            Domain::parse(".example.test")
+        );
+        assert!(matches("*.example.test", "api.example.test"));
+        assert!(matches("*.example.test", "example.test"));
+        assert!(!matches("*.example.test", "notexample.test"));
     }
 
     #[test]
     fn one_host_matches_only_itself() {
-        assert!(domain_matches("api.example.test", "api.example.test"));
-        assert!(domain_matches("api.example.test", "API.example.test"));
-        assert!(!domain_matches("api.example.test", "www.api.example.test"));
-        assert!(!domain_matches("api.example.test", "example.test"));
+        assert!(matches("api.example.test", "api.example.test"));
+        assert!(matches("api.example.test", "API.example.test"));
+        assert!(!matches("api.example.test", "www.api.example.test"));
+        assert!(!matches("api.example.test", "example.test"));
+    }
+
+    #[test]
+    fn an_ip_is_one_host() {
+        assert!(matches("127.0.0.1", "127.0.0.1"));
+        assert!(!matches("127.0.0.1", "127.0.0.2"));
+        assert!(!matches("127.0.0.1", "127.0.0.1.evil.test"));
+        // IPv6, with or without the brackets of a URL, and with a port.
+        assert!(matches("[::1]", "::1"));
+        assert!(matches("::1", "::1"));
+        assert!(matches("http://[::1]:8080/", "::1"));
+        assert!(!matches("[::1]", "::2"));
+    }
+
+    #[test]
+    fn a_service_with_no_dot_is_one_host() {
+        // A Docker service is reached as `http://api:8080/`: the host has no dot at all.
+        assert!(matches("api", "api"));
+        assert!(matches("http://api:8080/", "api"));
+        assert!(matches("api:8080", "api"));
+        assert!(matches("API", "api"));
+        assert!(!matches("api", "api.example.test"));
+        assert!(!matches("api", "web"));
+        // A dot is what separates one host from a domain, not the length of the name.
+        assert!(!matches("api.example.test", "api"));
+    }
+
+    #[test]
+    fn a_url_or_a_port_names_its_host() {
+        assert_eq!(
+            Domain::parse("https://api.example.test/1"),
+            Domain::Host("api.example.test".into())
+        );
+        assert_eq!(
+            Domain::parse("api.example.test:8443"),
+            Domain::Host("api.example.test".into())
+        );
+        assert_eq!(
+            Domain::parse(" Example.Test "),
+            Domain::Host("example.test".into())
+        );
+        assert_eq!(
+            Domain::parse(".Example.Test"),
+            Domain::Suffix("example.test".into())
+        );
+        assert_eq!(Domain::parse("*"), Domain::Any);
     }
 
     #[test]
     fn the_star_is_everybody() {
-        assert!(domain_matches("*", "api.example.test"));
-        assert!(domain_matches("*", "127.0.0.1"));
+        assert!(matches("*", "api.example.test"));
+        assert!(matches("*", "127.0.0.1"));
+        assert!(matches("*", "api"));
+        assert!(matches("*", "::1"));
     }
 
     #[test]
