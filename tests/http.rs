@@ -790,6 +790,61 @@ async fn a_hook_that_fails_returns_its_own_error_and_the_request_is_not_sent_aga
 }
 
 #[tokio::test]
+async fn a_401_with_no_hook_at_all_is_the_callers() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+
+    // The default policy is `Unauthorized::Hook`, but nothing was registered: the caller gets
+    // the 401 and decides (there is nothing for the client to log in to).
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert!(matches!(error, Error::Unauthorized(_)), "got {error:?}");
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(server.hits().len(), 1, "the request is not sent again");
+}
+
+#[tokio::test]
+async fn a_hook_for_a_service_with_no_dot_runs_for_that_host() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    server.reply(Reply::new(200));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let port = server.base_url().rsplit(':').next().unwrap().to_string();
+
+    let hook_calls = Arc::clone(&calls);
+    let mut client = Client::builder().quiet().clock(Arc::clone(&clock)).build();
+    // `localhost` has no dot, like the service name of a compose network (`http://api:8080/`).
+    client.on_unauthorized_for(["http://localhost:8080/", "127.0.0.1"], move |client| {
+        let hook_calls = Arc::clone(&hook_calls);
+        Box::pin(async move {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            client.set_cookie("auth=new");
+            Ok(())
+        })
+    });
+    client.set_cookie("auth=old");
+
+    let url = format!("http://localhost:{port}/x");
+    let answer = client.get(url).send().await.expect("sent again");
+
+    assert_eq!(answer.status, 200);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the hook ran for `localhost`"
+    );
+}
+
+#[tokio::test]
 async fn the_caller_policy_leaves_every_401_to_the_caller() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));
