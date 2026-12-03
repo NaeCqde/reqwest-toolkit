@@ -237,13 +237,16 @@ impl Client {
     ///
     /// It is called at most once per request, and never for a 401 to a request that is
     /// itself made from inside the hook (that 401 is the hook's own answer). Without a
-    /// hook, a 401 is an [`Error::Api`] like any other status.
+    /// hook (or with [`Unauthorized::Caller`], when no hook applies to the host, when the
+    /// request carried no cookie, or for the hook's own 401), a 401 is
+    /// [`Error::Unauthorized`] and the caller decides.
     ///
     /// Requests that are answered 401 at the same time share one call: the first one runs
     /// the hook, the others wait for it and then send again, so a burst of failures logs in
     /// once instead of once per request. The hook is run in the task of the request that
     /// wins, so a request it makes itself (its login) is awaited on that same task; a task
-    /// the hook spawns does not inherit that and would be answered 401 to the caller.
+    /// the hook spawns does not inherit that mark, and a request it makes waits for the
+    /// running login instead of starting another one.
     ///
     /// A hook that fails returns its [`Error`] to the caller of the request that ran it, and
     /// the request is not sent again; a request that was waiting then runs the hook itself.
@@ -378,10 +381,13 @@ impl Client {
         let mut relogged = false;
         loop {
             self.wait_for_interval().await;
-            let cookie = self.cookie().unwrap_or_default();
             // Read before the attempt goes out: if another request logs in while this one is
             // on the wire, the value it sees next time has moved and it does not log in again.
+            // The generation is read before the cookie, so a login that finishes in between
+            // is seen with its cookie rather than a stale one (that stale pair would log in a
+            // second time, once per racing request).
             let seen = self.generation.load(Ordering::SeqCst);
+            let cookie = self.cookie().unwrap_or_default();
             match self
                 .send_once(&method, url, headers, payload, timeout, &cookie)
                 .await
@@ -856,6 +862,8 @@ impl<'a> Request<'a> {
     /// # Errors
     ///
     /// [`Error::Api`] when the API answered with a status the client does not accept,
+    /// [`Error::Unauthorized`] when the 401 was left to the caller (see
+    /// [`Unauthorized`]),
     /// [`Error::Transport`] when no answer was read, [`Error::Url`] for a path that is not
     /// one, [`Error::Body`] when the body could not be made.
     pub async fn send(self) -> Result<Response, Error> {
