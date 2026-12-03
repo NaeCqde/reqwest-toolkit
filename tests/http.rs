@@ -4,7 +4,7 @@
 //! Every test here talks to a `TcpListener` of its own on `127.0.0.1`; nothing goes out to
 //! the network.
 
-use reqwest_toolkit::{Client, Clock, Error, RequestInterval, RetryPolicy};
+use reqwest_toolkit::{Client, Clock, Error, RequestInterval, RetryPolicy, Unauthorized};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -787,4 +787,86 @@ async fn a_hook_that_fails_returns_its_own_error_and_the_request_is_not_sent_aga
 
     assert!(matches!(error, Error::Url(message) if message == "no login today"));
     assert_eq!(server.hits().len(), 1, "the request is not sent again");
+}
+
+#[tokio::test]
+async fn the_caller_policy_leaves_every_401_to_the_caller() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let hook_calls = Arc::clone(&calls);
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .unauthorized(Unauthorized::Caller)
+        .on_unauthorized(move |_| {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        })
+        .build();
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert!(matches!(error, Error::Unauthorized(_)), "got {error:?}");
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the hook is not run");
+    assert_eq!(server.hits().len(), 1, "the request is not sent again");
+}
+
+#[tokio::test]
+async fn a_401_from_another_host_does_not_run_the_hook() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let port = server.base_url().rsplit(':').next().unwrap().to_string();
+
+    let hook_calls = Arc::clone(&calls);
+    let mut client = Client::builder().quiet().clock(Arc::clone(&clock)).build();
+    client.on_unauthorized_for(["api.example.test"], move |_| {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    });
+    client.set_cookie("auth=old");
+
+    // The client is given a full URL on a host the hook is not for.
+    let url = format!("http://localhost:{port}/x");
+    let error = client.get(url).send().await.unwrap_err();
+
+    assert!(matches!(error, Error::Unauthorized(_)), "got {error:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the hook is not run");
+}
+
+#[tokio::test]
+async fn a_hook_set_on_the_builder_runs_for_its_host() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    server.reply(Reply::new(200));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let hook_calls = Arc::clone(&calls);
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .on_unauthorized_for(["127.0.0.1"], move |client| {
+            let hook_calls = Arc::clone(&hook_calls);
+            Box::pin(async move {
+                hook_calls.fetch_add(1, Ordering::SeqCst);
+                client.set_cookie("auth=new");
+                Ok(())
+            })
+        })
+        .build();
+
+    let answer = client.get("/x").send().await.expect("sent again");
+
+    assert_eq!(answer.status, 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

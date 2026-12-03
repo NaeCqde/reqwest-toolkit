@@ -37,6 +37,11 @@ impl ApiError {
 pub enum Error {
     /// The API answered (429 and 401 retried as far as it could) with a status the client does not accept.
     Api(ApiError),
+    /// The API answered 401 and the client did not log in again itself: the
+    /// [`Unauthorized`](crate::Unauthorized) policy left it to the caller, no hook applies to
+    /// this host, the request carried no cookie, or the 401 came from inside the hook. Log in
+    /// and send the request again.
+    Unauthorized(ApiError),
     /// The request did not reach an answer: no connection, a broken one, or a timeout.
     Transport(String),
     /// The path is not one this client can turn into a URL (it has to start with `/`).
@@ -50,7 +55,7 @@ impl Error {
     #[must_use]
     pub fn status(&self) -> Option<u16> {
         match self {
-            Self::Api(e) => Some(e.status),
+            Self::Api(e) | Self::Unauthorized(e) => Some(e.status),
             _ => None,
         }
     }
@@ -59,7 +64,7 @@ impl Error {
     #[must_use]
     pub fn api(&self) -> Option<&ApiError> {
         match self {
-            Self::Api(e) => Some(e),
+            Self::Api(e) | Self::Unauthorized(e) => Some(e),
             _ => None,
         }
     }
@@ -80,6 +85,9 @@ impl fmt::Display for Error {
                 } else {
                     write!(f, "{} answered {}: {}", e.url, e.status, e.text())
                 }
+            }
+            Self::Unauthorized(e) => {
+                write!(f, "{} answered {}: log in again", e.url, e.status)
             }
             Self::Transport(message) => f.write_str(message),
             Self::Url(message) => f.write_str(message),
