@@ -8,9 +8,21 @@ use http::{HeaderMap, Method};
 use serde::Serialize;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+tokio::task_local! {
+    /// Set while an [`UnauthorizedHook`] runs in this task: a request the hook itself makes
+    /// must not go through the hook again (that 401 is the hook's own answer).
+    static IN_HOOK: ();
+}
+
+/// Whether this task is the one running an [`UnauthorizedHook`] right now.
+fn in_hook() -> bool {
+    IN_HOOK.try_with(|()| ()).is_ok()
+}
 
 /// How long connecting and the TLS handshake get, unless [`ClientBuilder::connect_timeout`]
 /// says otherwise.
@@ -36,6 +48,59 @@ pub type UnauthorizedHook = dyn for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Out
     + Send
     + Sync
     + 'static;
+
+/// What the client does when the API answers 401.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Unauthorized {
+    /// Run the hook (if one is set and its domains match) and send the request once more.
+    /// When no hook applies, the 401 is [`Error::Unauthorized`] and the caller decides.
+    #[default]
+    Hook,
+    /// Never run the hook: every 401 is [`Error::Unauthorized`] and the caller logs in and
+    /// sends the request again where it holds the credentials to do so.
+    Caller,
+}
+
+/// A hook and the hosts it is for.
+struct Hook {
+    /// `["*"]` for any host, `"api.example.test"` for one, `".example.test"` for a domain and
+    /// its subdomains. Compared with the host of the URL that was answered 401.
+    domains: Vec<String>,
+    run: Arc<UnauthorizedHook>,
+}
+
+impl Hook {
+    /// Whether this hook is for `host` (`None` when the URL has none, as with a `file:` URL).
+    fn applies_to(&self, host: Option<&str>) -> bool {
+        match host {
+            None => false,
+            Some(host) => self
+                .domains
+                .iter()
+                .any(|domain| domain_matches(domain, host)),
+        }
+    }
+}
+
+/// Whether `host` is what `domain` names: `*` is everybody, `.example.test` is the domain
+/// itself and everything under it, anything else is exactly that host.
+fn domain_matches(domain: &str, host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    if domain == "*" {
+        return true;
+    }
+    if let Some(suffix) = domain.strip_prefix('.') {
+        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    }
+    host == domain
+}
+
+/// The host of an absolute URL, in lower case.
+fn host_of(url: &str) -> Option<String> {
+    let uri: http::Uri = url.parse().ok()?;
+    uri.host().map(str::to_ascii_lowercase)
+}
 
 /// Where the client tells what it waits for.
 pub type Notifier = dyn Fn(&str) + Send + Sync + 'static;
@@ -70,9 +135,15 @@ pub struct Client {
     interval: RequestInterval,
     last_request: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
-    hook: Option<Arc<UnauthorizedHook>>,
+    unauthorized: Unauthorized,
+    hook: Option<Hook>,
     notifier: Arc<Notifier>,
-    in_relogin: AtomicBool,
+    /// Held by the one request that runs the hook, so a burst of 401s logs in once and the
+    /// others wait here instead of logging in again.
+    relogin: AsyncMutex<()>,
+    /// Bumped after the hook succeeded: a request that waited for the login sees a
+    /// different value and sends again instead of logging in itself.
+    generation: AtomicU64,
 }
 
 impl Client {
@@ -166,7 +237,19 @@ impl Client {
     ///
     /// It is called at most once per request, and never for a 401 to a request that is
     /// itself made from inside the hook (that 401 is the hook's own answer). Without a
-    /// hook, a 401 is an [`Error::Api`] like any other status.
+    /// hook (or with [`Unauthorized::Caller`], when no hook applies to the host, when the
+    /// request carried no cookie, or for the hook's own 401), a 401 is
+    /// [`Error::Unauthorized`] and the caller decides.
+    ///
+    /// Requests that are answered 401 at the same time share one call: the first one runs
+    /// the hook, the others wait for it and then send again, so a burst of failures logs in
+    /// once instead of once per request. The hook is run in the task of the request that
+    /// wins, so a request it makes itself (its login) is awaited on that same task; a task
+    /// the hook spawns does not inherit that mark, and a request it makes waits for the
+    /// running login instead of starting another one.
+    ///
+    /// A hook that fails returns its [`Error`] to the caller of the request that ran it, and
+    /// the request is not sent again; a request that was waiting then runs the hook itself.
     pub fn on_unauthorized<F>(&mut self, hook: F)
     where
         F: for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
@@ -174,7 +257,26 @@ impl Client {
             + Sync
             + 'static,
     {
-        self.hook = Some(Arc::new(hook));
+        self.on_unauthorized_for(["*"], hook);
+    }
+
+    /// Like [`on_unauthorized`](Self::on_unauthorized), but only for a 401 from these hosts:
+    /// `"api.example.test"` for one, `".example.test"` for a domain and its subdomains, `"*"`
+    /// for anybody. A 401 from another host is [`Error::Unauthorized`] and the hook is not
+    /// run, so a hook that logs in to one API is not run because another host answered 401.
+    pub fn on_unauthorized_for<I, S, F>(&mut self, domains: I, hook: F)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        F: for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hook = Some(Hook {
+            domains: domains.into_iter().map(Into::into).collect(),
+            run: Arc::new(hook),
+        });
     }
 
     /// Sets where waits are reported (never waits that are not taken).
@@ -271,6 +373,7 @@ impl Client {
         timeout: Option<Duration>,
     ) -> Result<Response, Error> {
         let policy = self.retry.clone();
+        let host = host_of(url);
         let max_attempts = policy.max_attempts.max(1);
         // Attempts spent on 5xx and communication errors, and waits spent on 429, are counted apart.
         let mut retries = 0u32;
@@ -278,6 +381,12 @@ impl Client {
         let mut relogged = false;
         loop {
             self.wait_for_interval().await;
+            // Read before the attempt goes out: if another request logs in while this one is
+            // on the wire, the value it sees next time has moved and it does not log in again.
+            // The generation is read before the cookie, so a login that finishes in between
+            // is seen with its cookie rather than a stale one (that stale pair would log in a
+            // second time, once per racing request).
+            let seen = self.generation.load(Ordering::SeqCst);
             let cookie = self.cookie().unwrap_or_default();
             match self
                 .send_once(&method, url, headers, payload, timeout, &cookie)
@@ -315,21 +424,46 @@ impl Client {
                         continue;
                     }
                     // The session ended: log in again (through the hook) and send once more.
-                    // A 401 to a request the hook itself makes is the hook's own answer, and a
-                    // request that carried no cookie cannot have had a session to renew.
-                    if status == 401
-                        && !relogged
-                        && !cookie.is_empty()
-                        && !self.in_relogin.load(Ordering::SeqCst)
-                    {
-                        if let Some(hook) = self.hook.clone() {
+                    // One request runs the hook; the requests answered 401 at the same time
+                    // wait here and send again with the cookie the hook put on the client,
+                    // without logging in a second time. A 401 to a request the hook itself
+                    // makes is the hook's own answer, and a request that carried no cookie
+                    // cannot have had a session to renew.
+                    if status == 401 {
+                        let renew = self.unauthorized == Unauthorized::Hook
+                            && !relogged
+                            && !cookie.is_empty()
+                            && !in_hook()
+                            && self
+                                .hook
+                                .as_ref()
+                                .is_some_and(|hook| hook.applies_to(host.as_deref()));
+                        if renew {
+                            let hook = self
+                                .hook
+                                .as_ref()
+                                .map(|hook| Arc::clone(&hook.run))
+                                .expect("a hook that applies");
                             relogged = true;
-                            self.in_relogin.store(true, Ordering::SeqCst);
-                            let outcome = hook(self).await;
-                            self.in_relogin.store(false, Ordering::SeqCst);
-                            outcome?;
+                            let logged_in = self.relogin.lock().await;
+                            if self.generation.load(Ordering::SeqCst) == seen {
+                                let outcome = IN_HOOK.scope((), hook(self)).await;
+                                match outcome {
+                                    Ok(()) => {
+                                        self.generation.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            drop(logged_in);
                             continue;
                         }
+                        // Not for the client to log in: the caller has what it takes.
+                        return Err(Error::Unauthorized(ApiError {
+                            status,
+                            url: url.to_string(),
+                            body,
+                        }));
                     }
                     if (500..600).contains(&status) && retries + 1 < max_attempts {
                         retries += 1;
@@ -441,6 +575,8 @@ pub struct ClientBuilder {
     read_timeout: Option<Duration>,
     clock: Arc<dyn Clock>,
     notifier: Arc<Notifier>,
+    unauthorized: Unauthorized,
+    hook: Option<Hook>,
 }
 
 impl Default for ClientBuilder {
@@ -456,6 +592,8 @@ impl Default for ClientBuilder {
             read_timeout: Some(DEFAULT_READ_TIMEOUT),
             clock: Arc::new(SystemClock),
             notifier: Arc::new(|message: &str| eprintln!("{message}")),
+            unauthorized: Unauthorized::default(),
+            hook: None,
         }
     }
 }
@@ -539,6 +677,47 @@ impl ClientBuilder {
         self.notifier(|_| {})
     }
 
+    /// Chooses what happens to a 401: the hook of this client ([`Unauthorized::Hook`], the
+    /// default) or the caller ([`Unauthorized::Caller`], every 401 is
+    /// [`Error::Unauthorized`] and the hook is not run).
+    #[must_use]
+    pub fn unauthorized(mut self, policy: Unauthorized) -> Self {
+        self.unauthorized = policy;
+        self
+    }
+
+    /// The hook for a 401, for every host (see [`Client::on_unauthorized`]).
+    #[must_use]
+    pub fn on_unauthorized<F>(self, hook: F) -> Self
+    where
+        F: for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.on_unauthorized_for(["*"], hook)
+    }
+
+    /// The hook for a 401, but only for these hosts: `"api.example.test"` for one,
+    /// `".example.test"` for a domain and its subdomains, `"*"` for anybody. A 401 from
+    /// another host is [`Error::Unauthorized`] and the hook is not run.
+    #[must_use]
+    pub fn on_unauthorized_for<I, S, F>(mut self, domains: I, hook: F) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        F: for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.hook = Some(Hook {
+            domains: domains.into_iter().map(Into::into).collect(),
+            run: Arc::new(hook),
+        });
+        self
+    }
+
     /// Makes the client.
     ///
     /// # Panics
@@ -572,9 +751,11 @@ impl ClientBuilder {
             interval: self.interval,
             last_request: Mutex::new(None),
             clock: self.clock,
-            hook: None,
+            unauthorized: self.unauthorized,
+            hook: self.hook,
             notifier: self.notifier,
-            in_relogin: AtomicBool::new(false),
+            relogin: AsyncMutex::new(()),
+            generation: AtomicU64::new(0),
         }
     }
 }
@@ -681,6 +862,8 @@ impl<'a> Request<'a> {
     /// # Errors
     ///
     /// [`Error::Api`] when the API answered with a status the client does not accept,
+    /// [`Error::Unauthorized`] when the 401 was left to the caller (see
+    /// [`Unauthorized`]),
     /// [`Error::Transport`] when no answer was read, [`Error::Url`] for a path that is not
     /// one, [`Error::Body`] when the body could not be made.
     pub async fn send(self) -> Result<Response, Error> {
@@ -894,5 +1077,52 @@ mod tests {
             ("password".to_string(), "x/y".to_string()),
         ];
         assert_eq!(form_encode(&fields), "username=a%20b&password=x%2Fy");
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    #[test]
+    fn a_domain_matches_itself_and_its_subdomains() {
+        assert!(domain_matches(".example.test", "example.test"));
+        assert!(domain_matches(".example.test", "api.example.test"));
+        assert!(domain_matches(".example.test", "a.b.example.test"));
+        assert!(domain_matches(".example.test", "API.Example.Test"));
+        assert!(!domain_matches(".example.test", "notexample.test"));
+        assert!(!domain_matches(".example.test", "example.test.evil"));
+    }
+
+    #[test]
+    fn one_host_matches_only_itself() {
+        assert!(domain_matches("api.example.test", "api.example.test"));
+        assert!(domain_matches("api.example.test", "API.example.test"));
+        assert!(!domain_matches("api.example.test", "www.api.example.test"));
+        assert!(!domain_matches("api.example.test", "example.test"));
+    }
+
+    #[test]
+    fn the_star_is_everybody() {
+        assert!(domain_matches("*", "api.example.test"));
+        assert!(domain_matches("*", "127.0.0.1"));
+    }
+
+    #[test]
+    fn the_host_of_a_url_is_its_host() {
+        assert_eq!(
+            host_of("https://API.example.test/api/1/users/me").as_deref(),
+            Some("api.example.test")
+        );
+        assert_eq!(
+            host_of("http://127.0.0.1:8080/x").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            host_of("https://example.test:8443/"),
+            host_of("https://example.test/")
+        );
+        // A path (never the case for a request: the client makes every URL absolute).
+        assert_eq!(host_of("/api/1/users/me"), None);
     }
 }

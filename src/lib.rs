@@ -34,7 +34,9 @@
 //! * A 5xx or a communication error is retried with an exponential backoff and jitter, up
 //!   to `max_attempts` attempts.
 //! * A 401 goes through the [`UnauthorizedHook`](Client::on_unauthorized) once, so the
-//!   caller can log in again.
+//!   caller can log in again — or, with [`Unauthorized::Caller`], straight back to the
+//!   caller as [`Error::Unauthorized`], which is what a client whose caller owns the
+//!   credentials wants.
 //! * Every wait goes through [`Clock`], which a test replaces with one that moves without
 //!   waiting.
 //!
@@ -51,8 +53,8 @@ mod interval;
 mod retry;
 
 pub use client::{
-    default_user_agent, Client, ClientBuilder, Notifier, Request, Response, UnauthorizedHook,
-    DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
+    default_user_agent, Client, ClientBuilder, Notifier, Request, Response, Unauthorized,
+    UnauthorizedHook, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
 };
 pub use clock::{Clock, SystemClock};
 pub use error::{ApiError, Error};
