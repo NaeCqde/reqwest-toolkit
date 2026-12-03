@@ -683,3 +683,108 @@ async fn the_defaults_are_the_ones_documented() {
         Err(Error::Url(_))
     ));
 }
+
+#[tokio::test]
+async fn two_401s_at_the_same_time_log_in_once() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    server.reply(Reply::new(401));
+    server.reply(Reply::new(200));
+    server.reply(Reply::new(200));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let hook_calls = Arc::clone(&calls);
+    client.on_unauthorized(move |client| {
+        let hook_calls = Arc::clone(&hook_calls);
+        Box::pin(async move {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            // Hand the other request a turn: it is answered 401 while this login is running.
+            tokio::task::yield_now().await;
+            client.set_cookie("auth=new");
+            Ok(())
+        })
+    });
+
+    let (first, second) = tokio::join!(client.get("/a").send(), client.get("/b").send());
+
+    let first = first.expect("the first request is sent again after the login");
+    let second = second.expect("the second waits for the login and is sent again");
+    assert_eq!((first.status, second.status), (200, 200));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a burst of 401s logs in once"
+    );
+    let hits = server.hits();
+    assert_eq!(hits.len(), 4);
+    let renewed = hits
+        .iter()
+        .filter(|hit| hit.header("cookie") == Some("auth=new"))
+        .count();
+    assert_eq!(renewed, 2, "both are sent again with the new cookie");
+}
+
+#[tokio::test]
+async fn a_401_to_the_logins_own_request_is_the_callers_error() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    server.reply(Reply::new(401));
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let mut client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let hook_calls = Arc::clone(&calls);
+    client.on_unauthorized(move |client| {
+        let hook_calls = Arc::clone(&hook_calls);
+        Box::pin(async move {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            // The login itself is answered 401 (a wrong password): the hook fails with it.
+            client.get("/auth/user").send().await?;
+            Ok(())
+        })
+    });
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the hook is not called for its own 401"
+    );
+    let hits = server.hits();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[1].path, "/auth/user");
+}
+
+#[tokio::test]
+async fn a_hook_that_fails_returns_its_own_error_and_the_request_is_not_sent_again() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+
+    let mut client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client.on_unauthorized(|_| Box::pin(async { Err(Error::Url("no login today".into())) }));
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert!(matches!(error, Error::Url(message) if message == "no login today"));
+    assert_eq!(server.hits().len(), 1, "the request is not sent again");
+}

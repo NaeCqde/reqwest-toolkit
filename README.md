@@ -28,7 +28,7 @@ async fn main() -> Result<(), Error> {
 | 接続 / 読み取りのタイムアウト | 30 秒 / 60 秒 | `connect_timeout` / `read_timeout`(どちらも `None` で無効) |
 | 429(レート制限) | `Retry-After`(余裕 5 秒)を上限 1 日まで待ち、5 回まで | `RetryPolicy::{rate_limit_wait, rate_limit_tries, retry_after_margin, retry_after_max}` |
 | 5xx・通信の失敗 | 指数バックオフ + ゆらぎ、7 回まで | `RetryPolicy::{max_attempts, base_delay, max_delay, jitter}` |
-| 401(セッション切れ) | 何もしない | `Client::on_unauthorized`(1 度だけ呼ばれ、その後もう一度送る) |
+| 401(セッション切れ) | 何もしない | `Client::on_unauthorized`(リクエスト 1 回につき 1 度。同時に 401 になったリクエストはログインを共有する) |
 | リクエストの間隔 | 無効 | `RequestInterval::every` / `ClientBuilder::interval` |
 | 待ち時間の計測 | 実時間 | `ClientBuilder::clock`(テスト用の時計に差し替えられる) |
 | 待ちの通知 | `eprintln!` | `ClientBuilder::notifier` |
@@ -36,6 +36,7 @@ async fn main() -> Result<(), Error> {
 - リダイレクトは追いません(`Cookie` とヘッダが別ホストへ移らないように)。3xx は `Error::Api` です
 - `Cookie` とヘッダは**ベース URL と同一 origin** にだけ送ります(`same_origin`: スキーム・ホスト・ポート)
 - 待ちはすべて `Clock` を通すので、テストは実時間を待たずにリトライ・429・間隔を確かめられます(`tests/http.rs` は `TcpListener` 相手にそれをやっています)
+- 401 が同時に何本も来ても、**ログインは 1 回**です。最初のリクエストがフックを実行し、その間に 401 になったリクエストは待って、新しい Cookie で送り直します(`generation` で判定)。フックが失敗した場合、そのエラーはフックを実行したリクエストの呼び出し元に返り、待っていたリクエストは順にフックを試します
 
 ## 使っている側
 

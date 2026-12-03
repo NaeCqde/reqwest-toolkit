@@ -8,9 +8,21 @@ use http::{HeaderMap, Method};
 use serde::Serialize;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+tokio::task_local! {
+    /// Set while an [`UnauthorizedHook`] runs in this task: a request the hook itself makes
+    /// must not go through the hook again (that 401 is the hook's own answer).
+    static IN_HOOK: ();
+}
+
+/// Whether this task is the one running an [`UnauthorizedHook`] right now.
+fn in_hook() -> bool {
+    IN_HOOK.try_with(|()| ()).is_ok()
+}
 
 /// How long connecting and the TLS handshake get, unless [`ClientBuilder::connect_timeout`]
 /// says otherwise.
@@ -72,7 +84,12 @@ pub struct Client {
     clock: Arc<dyn Clock>,
     hook: Option<Arc<UnauthorizedHook>>,
     notifier: Arc<Notifier>,
-    in_relogin: AtomicBool,
+    /// Held by the one request that runs the hook, so a burst of 401s logs in once and the
+    /// others wait here instead of logging in again.
+    relogin: AsyncMutex<()>,
+    /// Bumped after the hook succeeded: a request that waited for the login sees a
+    /// different value and sends again instead of logging in itself.
+    generation: AtomicU64,
 }
 
 impl Client {
@@ -167,6 +184,15 @@ impl Client {
     /// It is called at most once per request, and never for a 401 to a request that is
     /// itself made from inside the hook (that 401 is the hook's own answer). Without a
     /// hook, a 401 is an [`Error::Api`] like any other status.
+    ///
+    /// Requests that are answered 401 at the same time share one call: the first one runs
+    /// the hook, the others wait for it and then send again, so a burst of failures logs in
+    /// once instead of once per request. The hook is run in the task of the request that
+    /// wins, so a request it makes itself (its login) is awaited on that same task; a task
+    /// the hook spawns does not inherit that and would be answered 401 to the caller.
+    ///
+    /// A hook that fails returns its [`Error`] to the caller of the request that ran it, and
+    /// the request is not sent again; a request that was waiting then runs the hook itself.
     pub fn on_unauthorized<F>(&mut self, hook: F)
     where
         F: for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>
@@ -279,6 +305,9 @@ impl Client {
         loop {
             self.wait_for_interval().await;
             let cookie = self.cookie().unwrap_or_default();
+            // Read before the attempt goes out: if another request logs in while this one is
+            // on the wire, the value it sees next time has moved and it does not log in again.
+            let seen = self.generation.load(Ordering::SeqCst);
             match self
                 .send_once(&method, url, headers, payload, timeout, &cookie)
                 .await
@@ -315,19 +344,25 @@ impl Client {
                         continue;
                     }
                     // The session ended: log in again (through the hook) and send once more.
-                    // A 401 to a request the hook itself makes is the hook's own answer, and a
-                    // request that carried no cookie cannot have had a session to renew.
-                    if status == 401
-                        && !relogged
-                        && !cookie.is_empty()
-                        && !self.in_relogin.load(Ordering::SeqCst)
-                    {
+                    // One request runs the hook; the requests answered 401 at the same time
+                    // wait here and send again with the cookie the hook put on the client,
+                    // without logging in a second time. A 401 to a request the hook itself
+                    // makes is the hook's own answer, and a request that carried no cookie
+                    // cannot have had a session to renew.
+                    if status == 401 && !relogged && !cookie.is_empty() && !in_hook() {
                         if let Some(hook) = self.hook.clone() {
                             relogged = true;
-                            self.in_relogin.store(true, Ordering::SeqCst);
-                            let outcome = hook(self).await;
-                            self.in_relogin.store(false, Ordering::SeqCst);
-                            outcome?;
+                            let logged_in = self.relogin.lock().await;
+                            if self.generation.load(Ordering::SeqCst) == seen {
+                                let outcome = IN_HOOK.scope((), hook(self)).await;
+                                match outcome {
+                                    Ok(()) => {
+                                        self.generation.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            drop(logged_in);
                             continue;
                         }
                     }
@@ -574,7 +609,8 @@ impl ClientBuilder {
             clock: self.clock,
             hook: None,
             notifier: self.notifier,
-            in_relogin: AtomicBool::new(false),
+            relogin: AsyncMutex::new(()),
+            generation: AtomicU64::new(0),
         }
     }
 }

@@ -11,7 +11,7 @@ http = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 serde_json = "1.0.154"
