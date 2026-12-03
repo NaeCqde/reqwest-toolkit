@@ -63,7 +63,12 @@ let client = Client::builder()
 
 - `Unauthorized::Hook`(既定): フックが設定されていて**そのホストが対象**なら、リクエスト 1 回につき 1 度だけ実行し、送り直します。当てはまるフックが無い 401 は `Error::Unauthorized` です
 - `Unauthorized::Caller`: フックを設定していても実行せず、すべての 401 を `Error::Unauthorized` で返します。呼び出し元がログインして投げ直す使い方
-- **ホストの限定**: `on_unauthorized_for(["api.example.test", ".example.test"], hook)` のように書きます。`"api.example.test"` はそのホストだけ、`".example.test"` はドメインとそのサブドメイン、`"*"` は全部(=`on_unauthorized`)。ポートは見ません
+- **ホストの限定**: `on_unauthorized_for(["api.example.test", ".example.test"], hook)` のように書きます。書き方は次のとおりです
+  - `"api.example.test"` — そのホストだけ。IP(`"127.0.0.1"`、`"[::1]"`)や、ドットの無い名前(`"api"`、Docker の `"http://api:8080/"`、`"localhost"`)も同じ書き方
+  - `".example.test"` / `"*.example.test"` — ドメインとそのサブドメイン
+  - `"*"` — 全部(=`on_unauthorized`)
+  - `host:port` や `http://host/` の形でも書けます。ポートは見ず、大文字と小文字も区別しません
+- フックが無い場合、**対象外のホスト**が 401 を返した場合は、`Error::Unauthorized` で呼び出し元に返ります(クライアントはログインしません)
 - 401 が同時に何本も来ても、**ログインは 1 回**です(下の「何をするか」の記述と同じ)。フック自身が出すリクエストの 401 は `Error::Unauthorized` になり、フックには戻りません
 
 ## 使っている側
