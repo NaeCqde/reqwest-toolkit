@@ -1022,7 +1022,11 @@ async fn a_429_a_no_rule_waits_for_is_an_error_at_once() {
     let error = client.get("/x").send().await.unwrap_err();
 
     assert_eq!(error.status(), Some(429));
-    assert_eq!(server.hits().len(), 1, "no second try for a URL no rule names");
+    assert_eq!(
+        server.hits().len(),
+        1,
+        "no second try for a URL no rule names"
+    );
     assert!(
         clock.sleeps().is_empty(),
         "nothing is waited for a URL no rule names"
