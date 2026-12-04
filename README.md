@@ -106,18 +106,38 @@ let mut client = reqwest_toolkit::Client::builder()
 
 ## 転送まわり
 
-- HTTP/2(`http2`)と TLS は `rustls`(webpki のルート証明書)
-- 応答の圧縮 `gzip` / `brotli` / `deflate` / `zstd` をすべて有効にしている(要求に `Accept-Encoding` を付け、受け取った本文は復号される)
-- HTTP/3 は有効にしていない(reqwest の `http3` は `--cfg reqwest_unstable` が要るため)
+既定(`default`)で有効なもの:
+
+- **HTTPS(必須)** — `rustls-tls`(webpki の組み込みルート)+ `rustls-tls-native-roots`(OS のシステム証明書)。この 2 つがこのクレートの最低要件です
+- **HTTP/2** — `http2`
+- **応答の圧縮** — `gzip` / `brotli` / `deflate` / `zstd`(要求に `Accept-Encoding` を付け、受け取った本文は復号される)
+- **文字コード** — `charset`
+
+reqwest の残りの機能は、名前をそのまま使って選べます(`default-features = false` にして必要なものだけでも可)。
+
+| feature | 何ができる |
+|---|---|
+| `stream` | `Response::bytes_stream()` で本文を逐次読む |
+| `multipart` | `Request::multipart` |
+| `cookies` | reqwest 自身のクッキー保管庫(このクレートは `Cookie` ヘッダを自前で付けるので不要) |
+| `json` | `Request::json`(このクレートは自前で `serde_json` を使うので不要) |
+| `socks` | SOCKS プロキシ |
+| `system-proxy` | 環境変数と OS のプロキシ設定を読む |
+| `hickory-dns` | 非同期 DNS |
+| `native-tls` / `native-tls-alpn` / `native-tls-vendored` | TLS を OS の実装に任せる(OpenSSL / SChannel) |
+| `rustls-tls-webpki-roots` / `rustls-tls-manual-roots` / `rustls-tls-native-roots` | rustls のルート証明書の選び方(単独で使う場合) |
+| `blocking` | 同期版の `reqwest::blocking`(このクレートは async 専用) |
+
+`http3` は転送していません。reqwest の `http3` は `RUSTFLAGS=--cfg reqwest_unstable` でのビルドが必要で、ライブラリからは要求できないためです。
 
 ## 使っている側
 
-- [`vrchat-toolkit`](https://github.com/NaeCqde/vrchat-toolkit) — `crates/vrchat-api` がこのクレートの薄い層(VRChat のベース URL と `User-Agent`)です
+- [`vrchat-toolkit`](https://github.com/NaeCqde/vrchat-toolkit) — `crates/vrchat-toolkit-api` がこのクレートの薄い層(VRChat のベース URL と `User-Agent`、既定の待ち時間)です
 
 ## ビルド
 
 ```sh
-cargo test            # 単体 21 件 + 統合 25 件 + doc 2 件
+cargo test            # 単体 28 件 + 統合 28 件 + doc 3 件
 cargo clippy --all-targets -- -D warnings
 ```
 
