@@ -128,6 +128,9 @@ jobs:
                   PROMPT
                   # The agent must not set the environment of the next step (GITHUB_ENV / GITHUB_PATH): a file of the
                   # pull request could otherwise make it write BASH_ENV there and run code in the step that holds the token.
+                  # The agent commits; give it an identity that is nobody else's account.
+                  git config user.name "Security Agent"
+                  git config user.email "ai-agent@nae.quest"
                   GITHUB_ENV="$RUNNER_TEMP/env.ignored" GITHUB_PATH="$RUNNER_TEMP/path.ignored" \
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
                       --tools "read,grep,find,ls,edit,write,bash" \
@@ -157,6 +160,9 @@ jobs:
                       (`gh pr comment ${{ github.event.pull_request.number }} --body-file <file>`). Do not edit, commit, push or merge.
                   PROMPT
                   # The agent must not set the environment of the next step (GITHUB_ENV / GITHUB_PATH).
+                  # The agent commits; give it an identity that is nobody else's account.
+                  git config user.name "Security Agent"
+                  git config user.email "ai-agent@nae.quest"
                   GITHUB_ENV="$RUNNER_TEMP/env.ignored" GITHUB_PATH="$RUNNER_TEMP/path.ignored" \
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
                       --tools "read,grep,find,ls,write,bash" \
@@ -288,6 +294,9 @@ jobs:
                          lists, TODO / FIXME / placeholder code that the change itself adds, half-done features, failing or missing tests the
                          author mentions). Say in the comment what is missing.
                   PROMPT
+                  # The agent commits; give it an identity that is nobody else's account.
+                  git config user.name "Security Agent"
+                  git config user.email "ai-agent@nae.quest"
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking low \
                       --tools "read,grep,find,ls,write" \
                       --no-extensions --no-skills --no-mcp --no-context-files --no-approve \
@@ -444,6 +453,9 @@ jobs:
                          none failed, merge with `gh pr merge --squash --delete-branch`. If a run fails, leave the PR open and say why in a comment.
                   PROMPT
                   # The agent must not set the environment of the next step (GITHUB_ENV / GITHUB_PATH).
+                  # The agent commits; give it an identity that is nobody else's account.
+                  git config user.name "Security Agent"
+                  git config user.email "ai-agent@nae.quest"
                   GITHUB_ENV="$RUNNER_TEMP/env.ignored" GITHUB_PATH="$RUNNER_TEMP/path.ignored" \
                   pi -p --no-session --provider opencode-go --model deepseek-v4.1-flash --thinking medium \
                       --tools "read,grep,find,ls,edit,write,bash" \
