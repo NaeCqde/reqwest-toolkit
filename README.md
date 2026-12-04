@@ -145,7 +145,7 @@ reqwest の残りの機能は、名前をそのまま使って選べます(`defa
 
 | feature | 何ができる |
 |---|---|
-| `stream` | `Response::bytes_stream()` で本文を逐次読む |
+| `stream` | `Request::send_stream()` で本文を逐次読む(`StreamResponse::chunk`。受け取った分だけメモリに載る) |
 | `multipart` | `Request::multipart` |
 | `cookies` | reqwest 自身のクッキー保管庫(このクレートは `Cookie` ヘッダを自前で付けるので不要) |
 | `json` | `Request::json`(このクレートは自前で `serde_json` を使うので不要) |
@@ -157,6 +157,22 @@ reqwest の残りの機能は、名前をそのまま使って選べます(`defa
 | `blocking` | 同期版の `reqwest::blocking`(このクレートは async 専用) |
 
 `http3` は転送していません。reqwest の `http3` は `RUSTFLAGS=--cfg reqwest_unstable` でのビルドが必要で、ライブラリからは要求できないためです。
+
+## 本文を少しずつ受け取る(`stream`)
+
+ダウンロードの進捗を見たい、といったときは `send_stream` を使います(応答は全部読まずに返る)。
+
+```rust
+let mut answer = client.get("/file").send_stream().await?;
+println!("{:?} bytes", answer.content_length());
+while let Some(chunk) = answer.chunk().await? {
+    file.write_all(&chunk)?;   // 受け取った分だけ書く
+}
+```
+
+- 待ち時間の規則と 401 のフックは「応答の頭」にだけ効きます。本文の途中で切れたら再送はしません
+- 2xx 以外は、本文を読んで `Error::Api`(`401` だけ `Error::Unauthorized`)にして返します
+- 使うには `features = ["stream"]` を有効にします
 
 ## 使っている側
 

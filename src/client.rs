@@ -586,6 +586,85 @@ impl Client {
         }
     }
 
+    /// Sends and hands the body back unread (feature `stream`).
+    ///
+    /// The rules' interval and the 401 hook apply to the head of the answer. The body is not
+    /// retried: a caller that got part of it decides what to do.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unauthorized`] when the answer is a 401 the hook does not handle, [`Error::Api`]
+    /// for any other status that is not a 2xx.
+    #[cfg(feature = "stream")]
+    async fn execute_stream(
+        &self,
+        method: Method,
+        url: &str,
+        headers: &[(String, String)],
+        payload: Option<&Payload>,
+        timeout: Option<Duration>,
+    ) -> Result<StreamResponse, Error> {
+        let mut relogged = false;
+        loop {
+            self.wait_for_interval(url).await;
+            let seen = self.generation.load(Ordering::SeqCst);
+            let cookie = self.cookie().unwrap_or_default();
+            let response = self
+                .stream_once(&method, url, headers, payload, timeout, &cookie)
+                .await?;
+            let status = response.status().as_u16();
+            if (200..300).contains(&status) {
+                let headers = response.headers().clone();
+                return Ok(StreamResponse {
+                    status,
+                    headers,
+                    inner: response,
+                });
+            }
+            if status == 401
+                && !relogged
+                && !cookie.is_empty()
+                && !in_hook()
+                && self.unauthorized == Unauthorized::Hook
+                && self.hook.as_ref().is_some_and(|hook| hook.applies_to(url))
+            {
+                relogged = true;
+                let hook = self
+                    .hook
+                    .as_ref()
+                    .map(|hook| Arc::clone(&hook.run))
+                    .expect("a hook that applies");
+                let logged_in = self.relogin.lock().await;
+                if self.generation.load(Ordering::SeqCst) == seen {
+                    match IN_HOOK.scope((), hook(self)).await {
+                        Ok(()) => {
+                            self.generation.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                drop(logged_in);
+                continue;
+            }
+            // The body of an answer that is not an answer carries the message.
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| Error::Transport(format!("the answer of {url} broke off: {e}")))?
+                .to_vec();
+            let api = ApiError {
+                status,
+                url: url.to_string(),
+                body,
+            };
+            return if status == 401 {
+                Err(Error::Unauthorized(api))
+            } else {
+                Err(Error::Api(api))
+            };
+        }
+    }
+
     /// One attempt: builds the request afresh and reads the whole answer.
     async fn send_once(
         &self,
@@ -596,6 +675,49 @@ impl Client {
         timeout: Option<Duration>,
         cookie: &str,
     ) -> Result<(u16, HeaderMap, Vec<u8>), Error> {
+        let response = self
+            .build(method, url, extra, payload, timeout, cookie)?
+            .send()
+            .await
+            .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Error::Transport(format!("the answer of {url} broke off: {e}")))?
+            .to_vec();
+        Ok((status, headers, body))
+    }
+
+    /// One attempt whose body is left unread: the caller takes the bytes as they arrive.
+    #[cfg(feature = "stream")]
+    async fn stream_once(
+        &self,
+        method: &Method,
+        url: &str,
+        extra: &[(String, String)],
+        payload: Option<&Payload>,
+        timeout: Option<Duration>,
+        cookie: &str,
+    ) -> Result<reqwest::Response, Error> {
+        self.build(method, url, extra, payload, timeout, cookie)?
+            .send()
+            .await
+            .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))
+    }
+
+    /// Builds one attempt: the URL, the headers (the cookie only to the API's own origin) and
+    /// the body.
+    fn build(
+        &self,
+        method: &Method,
+        url: &str,
+        extra: &[(String, String)],
+        payload: Option<&Payload>,
+        timeout: Option<Duration>,
+        cookie: &str,
+    ) -> Result<reqwest::RequestBuilder, Error> {
         let target = reqwest::Url::parse(url)
             .map_err(|e| Error::Url(format!("the request for {url} could not be built: {e}")))?;
         let mut headers = HeaderMap::new();
@@ -631,18 +753,7 @@ impl Client {
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
-        let response = builder
-            .send()
-            .await
-            .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
-        let status = response.status().as_u16();
-        let headers = response.headers().clone();
-        let body = response
-            .bytes()
-            .await
-            .map_err(|e| Error::Transport(format!("the answer of {url} broke off: {e}")))?
-            .to_vec();
-        Ok((status, headers, body))
+        Ok(builder)
     }
 }
 
@@ -968,21 +1079,7 @@ impl<'a> Request<'a> {
     /// [`Error::Transport`] when no answer was read, [`Error::Url`] for a path that is not
     /// one, [`Error::Body`] when the body could not be made.
     pub async fn send(self) -> Result<Response, Error> {
-        let payload = match self.body {
-            None => None,
-            Some(Body::Json(bytes)) => Some(Payload {
-                bytes: bytes.map_err(Error::Body)?,
-                content_type: Some("application/json"),
-            }),
-            Some(Body::Form(fields)) => Some(Payload {
-                bytes: form_encode(&fields).into_bytes(),
-                content_type: Some("application/x-www-form-urlencoded"),
-            }),
-            Some(Body::Bytes(bytes)) => Some(Payload {
-                bytes,
-                content_type: None,
-            }),
-        };
+        let payload = self.payload()?;
         let url = build_url(self.client.url(&self.path)?, &self.query);
         self.client
             .execute(
@@ -993,6 +1090,47 @@ impl<'a> Request<'a> {
                 self.timeout,
             )
             .await
+    }
+
+    /// Sends and leaves the body unread: the answer comes back piece by piece (feature
+    /// `stream`).
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Request::send`], plus [`Error::Transport`] when the body breaks off while
+    /// the caller reads it.
+    #[cfg(feature = "stream")]
+    pub async fn send_stream(self) -> Result<StreamResponse, Error> {
+        let payload = self.payload()?;
+        let url = build_url(self.client.url(&self.path)?, &self.query);
+        self.client
+            .execute_stream(
+                self.method,
+                &url,
+                &self.headers,
+                payload.as_ref(),
+                self.timeout,
+            )
+            .await
+    }
+
+    /// The body as the transport takes it (a JSON or form body becomes bytes).
+    fn payload(&self) -> Result<Option<Payload>, Error> {
+        Ok(match &self.body {
+            None => None,
+            Some(Body::Json(bytes)) => Some(Payload {
+                bytes: bytes.clone().map_err(Error::Body)?,
+                content_type: Some("application/json"),
+            }),
+            Some(Body::Form(fields)) => Some(Payload {
+                bytes: form_encode(fields).into_bytes(),
+                content_type: Some("application/x-www-form-urlencoded"),
+            }),
+            Some(Body::Bytes(bytes)) => Some(Payload {
+                bytes: bytes.clone(),
+                content_type: None,
+            }),
+        })
     }
 }
 
@@ -1028,6 +1166,53 @@ impl Response {
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, Error> {
         serde_json::from_slice(&self.body)
             .map_err(|e| Error::Body(format!("the answer is not the JSON expected: {e}")))
+    }
+}
+
+/// An answer whose body is still arriving, asked for with `Request::send_stream` (feature
+/// `stream`).
+///
+/// Nothing of the body is held in memory: the caller takes it a piece at a time, which is how
+/// a download shows its progress or writes straight to a file.
+#[cfg(feature = "stream")]
+#[derive(Debug)]
+pub struct StreamResponse {
+    status: u16,
+    headers: HeaderMap,
+    inner: reqwest::Response,
+}
+
+#[cfg(feature = "stream")]
+impl StreamResponse {
+    /// The status (2xx).
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The headers of the answer.
+    #[must_use]
+    pub fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    /// The bytes the server said it would send, when it said.
+    #[must_use]
+    pub fn content_length(&self) -> Option<u64> {
+        self.inner.content_length()
+    }
+
+    /// The next piece of the body, and `None` once the body has ended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Transport`] when the body breaks off.
+    pub async fn chunk(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        self.inner
+            .chunk()
+            .await
+            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
+            .map_err(|e| Error::Transport(format!("the body broke off: {e}")))
     }
 }
 
