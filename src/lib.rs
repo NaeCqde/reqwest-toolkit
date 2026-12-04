@@ -53,6 +53,8 @@ mod interval;
 mod retry;
 mod rules;
 
+#[cfg(feature = "stream")]
+pub use client::StreamResponse;
 pub use client::{
     default_user_agent, Client, ClientBuilder, Notifier, Request, Response, Unauthorized,
     UnauthorizedHook, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,

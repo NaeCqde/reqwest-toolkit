@@ -102,7 +102,13 @@ impl RetryPolicy {
         if seconds.is_nan() {
             return self.max_delay;
         }
-        let capped = seconds.min(self.max_delay.as_secs_f64());
+        let capped = if self.max_delay.is_zero() {
+            // A zero cap would swallow every delay; read it as "no cap" so that setting only
+            // `base_delay` does what it says.
+            seconds
+        } else {
+            seconds.min(self.max_delay.as_secs_f64())
+        };
         let seconds = if self.jitter {
             capped * (0.5 + 0.5 * random_unit())
         } else {
@@ -186,6 +192,18 @@ mod tests {
             Duration::from_secs(2),
             "held at max_delay"
         );
+    }
+
+    #[test]
+    fn a_zero_cap_does_not_swallow_the_backoff() {
+        let policy = RetryPolicy {
+            base_delay: Duration::from_millis(500),
+            jitter: false,
+            max_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        };
+        assert_eq!(policy.backoff(1), Duration::from_millis(500));
+        assert_eq!(policy.backoff(3), Duration::from_secs(2));
     }
 
     #[test]
