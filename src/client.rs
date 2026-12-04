@@ -307,6 +307,11 @@ impl Client {
     /// one domain therefore needs a literal scheme and host (`"https://api.vrchat.cloud/*"`),
     /// one pattern per host, with no `*` in the authority.
     ///
+    /// A star right after the host is the same trap: `"https://api.example.test*"` also
+    /// matches `https://api.example.testmalware.lol/`. It is not needed to cover the bare
+    /// host either, since a request URL always has the `/` of an empty path — `"<scheme>://<host>/*"`
+    /// is the pattern to write.
+    ///
     /// A 401 the patterns do not cover — or when no hook was set at all — is
     /// [`Error::Unauthorized`] and the hook is not run, so a hook that logs in to one API is
     /// not run because another API answered 401.
@@ -1185,9 +1190,24 @@ mod pattern_tests {
             "https://api.example.test/*",
             "https://www.api.example.test/1"
         ));
+        // A star right after the host is not a way to cover the bare host as well: it
+        // swallows what another host continues with. A URL the parser makes always has the
+        // `/` of an empty path, so `/*` is the form to write and the bare host is not needed.
+        assert!(matches(
+            "https://api.example.test*",
+            "https://api.example.testmalware.lol/"
+        ));
         assert!(!matches(
             "https://api.example.test/*",
-            "https://api.example.test.evil/1"
+            "https://api.example.testmalware.lol/"
+        ));
+        let api = a_hook(&["https://api.example.test/*"]);
+        assert!(api.applies_to("https://api.example.test/"));
+        assert!(api.applies_to("https://api.example.test/v1/avatars"));
+        assert!(!api.applies_to("https://api.example.test:8443/x"));
+        assert!(!matches(
+            "https://api.example.test/*",
+            "https://api.example.test.evil/"
         ));
         assert!(!matches(
             "https://api.example.test/*",
