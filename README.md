@@ -70,6 +70,7 @@ let client = Client::builder()
   - `"https://api.example.test/*"` — そのホストの API だけ。`"https://api.example.test/1/*"` なら更に狭く、`"https://*.vrchat.cloud/*"` ならそのサブドメイン(`"https://vrchat.cloud/*"` はドメイン自身)。どれも `https` かつポート無しに固定なので、`http://` や別ポートも受けたいときは `"*vrchat.cloud*"` を使います(下の注意のとおり、別のホストにも当たります)
   - パターンは URL の文字列で、ホストの検査ではありません。`*` は `.` も `/` も `?` も飲み込むので、`"*vrchat.cloud*"` は `https://vrchat.cloud.evil.test/` や `https://evil.test/?next=vrchat.cloud` にも当たります。**ホスト部分に `*` を使ったパターンも同じです**: `"https://*.vrchat.cloud/*"` は `https://evil.test/.vrchat.cloud/1` にも当たります(`*` が `/` を越えてパスまで飲み込むため)。ホストを限定したいときは、`*` をホストに入れず、`"https://api.vrchat.cloud/*"` のようにスキームとホストを字面で固定したパターンをホストごとに列挙してください
   - 空文字や空白だけのパターンは `Error::Pattern` になります(何も指さないフックは書いた人の意図ではないため)
+  - ホスト直後に `*` を置くのは罠です: `"https://api.example.test*"` は `https://api.example.testmalware.lol/` にも当たります。そもそも送る URL はパスが空でも `/` を持つ(`https://api.example.test` を送ると `https://api.example.test/` になる)ので、`"<scheme>://<host>/*"` だけで十分です
   - URL は送るそのままの文字列と比べます(ホストの大文字と小文字は区別しません、というのは URL の書き方の話で、パターンは字面どおり)
 - フックが無い場合、**対象外の URL** が 401 を返した場合は、`Error::Unauthorized` で呼び出し元に返ります(クライアントはログインしません)
 - 401 が同時に何本も来ても、**ログインは 1 回**です(下の「何をするか」の記述と同じ)。フック自身が出すリクエストの 401 は `Error::Unauthorized` になり、フックには戻りません
