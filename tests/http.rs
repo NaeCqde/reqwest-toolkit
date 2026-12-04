@@ -240,7 +240,11 @@ async fn a_429_waits_what_retry_after_says_plus_the_margin() {
     server.reply(Reply::new(429).header("Retry-After", "3"));
     server.reply(Reply::new(200).body(r#"{"ok":true}"#));
 
-    let response = client(&server, Arc::clone(&clock))
+    let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
+    client.retry_mut().retry_after_margin = Duration::from_secs(5);
+    client.retry_mut().rate_limit_tries = 5;
+    let response = client
         .get("/users/me")
         .send()
         .await
@@ -266,7 +270,10 @@ async fn a_429_without_retry_after_waits_the_configured_time() {
     server.reply(Reply::new(429));
     server.reply(Reply::new(200));
 
-    client(&server, Arc::clone(&clock))
+    let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
+    client.retry_mut().rate_limit_tries = 5;
+    client
         .get("/x")
         .send()
         .await
@@ -281,6 +288,7 @@ async fn a_429_is_given_up_after_rate_limit_tries() {
     let server = Server::start(Arc::clone(&clock));
     server.reply(Reply::new(429));
     let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
     client.retry_mut().rate_limit_tries = 2;
 
     let error = client.get("/x").send().await.unwrap_err();
@@ -410,13 +418,32 @@ async fn another_client_does_not_wait_for_this_one() {
 }
 
 #[tokio::test]
+async fn the_defaults_send_at_once_and_let_a_429_pass_straight_through() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429).header("Retry-After", "3"));
+    server.reply(Reply::new(200));
+
+    let error = client(&server, Arc::clone(&clock))
+        .get("/x")
+        .send()
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(server.hits().len(), 1, "no second try without a policy");
+    assert!(clock.sleeps().is_empty(), "the default waits for nothing");
+}
+
+#[tokio::test]
 async fn a_rewritten_policy_changes_the_wait() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));
     server.reply(Reply::new(429));
     server.reply(Reply::new(200));
 
-    let patient = client(&server, Arc::clone(&clock));
+    let mut patient = client(&server, Arc::clone(&clock));
+    patient.retry_mut().rate_limit_wait = Duration::from_secs(3600);
     patient
         .get("/x")
         .send()
@@ -649,14 +676,15 @@ async fn a_redirect_is_not_followed_so_credentials_stay_with_the_api() {
 async fn the_defaults_are_the_ones_documented() {
     let policy = RetryPolicy::default();
     assert_eq!(policy.max_attempts, 3);
-    assert_eq!(policy.base_delay, Duration::from_millis(500));
-    assert_eq!(policy.max_delay, Duration::from_secs(30));
-    assert!((policy.multiplier - 2.0).abs() < f64::EPSILON);
-    assert!(policy.jitter);
-    assert_eq!(policy.rate_limit_wait, Duration::from_secs(3600));
+    // Every wait is off: a request goes out as soon as it is made.
+    assert_eq!(policy.base_delay, Duration::ZERO);
+    assert_eq!(policy.max_delay, Duration::ZERO);
+    assert!(!policy.jitter);
+    assert_eq!(policy.rate_limit_wait, Duration::ZERO);
     assert_eq!(policy.rate_limit_tries, 5);
-    assert_eq!(policy.retry_after_margin, Duration::from_secs(5));
+    assert_eq!(policy.retry_after_margin, Duration::ZERO);
     assert_eq!(policy.retry_after_max, Duration::from_secs(86_400));
+    assert!((policy.multiplier - 2.0).abs() < f64::EPSILON);
     assert_eq!(RequestInterval::default().min_interval, Duration::ZERO);
     assert!(!RequestInterval::default().is_enabled());
 

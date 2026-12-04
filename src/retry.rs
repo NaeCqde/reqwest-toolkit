@@ -9,17 +9,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// The policy belongs to the [`crate::Client`] that holds it: `client.retry()` reads it,
 /// `client.retry_mut()` changes it, and the change is used by the very next request.
 ///
+/// **The default waits for nothing**: every duration is zero, so a request goes out as soon
+/// as it is made, a 5xx or a communication error is sent again at once, and a 429 is an
+/// error at once (no `Retry-After` is waited out). A caller that wants the API to be spared
+/// sets the waits it wants — `client.retry_mut().rate_limit_wait = ..`.
+///
 /// Two kinds of waiting are told apart:
 ///
-/// * a 429 (too many requests): the `Retry-After` header when the answer has one (a few
-///   seconds of margin added, because the request must not come a moment too soon),
-///   otherwise [`rate_limit_wait`](Self::rate_limit_wait). At most
-///   [`rate_limit_tries`](Self::rate_limit_tries) waits in a row, and a
-///   [`rate_limit_wait`](Self::rate_limit_wait) of zero makes a 429 an error at once.
+/// * a 429 (too many requests): the `Retry-After` header when the answer has one (plus
+///   [`retry_after_margin`](Self::retry_after_margin), because the request must not come a
+///   moment too soon), otherwise [`rate_limit_wait`](Self::rate_limit_wait). At most
+///   [`rate_limit_tries`](Self::rate_limit_tries) waits in a row (five by default), and a
+///   [`rate_limit_wait`](Self::rate_limit_wait) of zero (the default) makes a 429 an error
+///   at once, however many waits are allowed.
 /// * a 5xx or a communication error: an exponential backoff from
 ///   [`base_delay`](Self::base_delay) up to [`max_delay`](Self::max_delay), with jitter
 ///   when [`jitter`](Self::jitter) is on, at most [`max_attempts`](Self::max_attempts)
-///   attempts in all.
+///   attempts in all. With a [`base_delay`](Self::base_delay) of zero (the default) the
+///   attempts follow each other without a pause.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryPolicy {
     /// How many attempts a 5xx or a communication error gets in all (1 = no retry).
@@ -46,13 +53,13 @@ impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             max_attempts: 3,
-            base_delay: Duration::from_millis(500),
-            max_delay: Duration::from_secs(30),
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
             multiplier: 2.0,
-            jitter: true,
-            rate_limit_wait: Duration::from_secs(3600),
+            jitter: false,
+            rate_limit_wait: Duration::ZERO,
             rate_limit_tries: 5,
-            retry_after_margin: Duration::from_secs(5),
+            retry_after_margin: Duration::ZERO,
             retry_after_max: Duration::from_secs(86_400),
         }
     }
@@ -186,7 +193,11 @@ mod tests {
 
     #[test]
     fn retry_after_is_read_as_seconds_with_a_margin() {
-        let policy = RetryPolicy::default();
+        let policy = RetryPolicy {
+            retry_after_margin: Duration::from_secs(5),
+            retry_after_max: Duration::from_secs(86_400),
+            ..RetryPolicy::default()
+        };
         assert_eq!(policy.retry_after(&HeaderMap::new()), None);
         assert_eq!(
             policy.retry_after(&headers("225")),
