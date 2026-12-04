@@ -105,6 +105,33 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// A URL pattern that could not be read.
+#[derive(Debug)]
+pub struct PatternError {
+    pub(crate) pattern: String,
+    pub(crate) reason: String,
+}
+
+impl PatternError {
+    /// The pattern as it was written.
+    #[must_use]
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+}
+
+impl fmt::Display for PatternError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` is not a URL pattern: {}",
+            self.pattern, self.reason
+        )
+    }
+}
+
+impl std::error::Error for PatternError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

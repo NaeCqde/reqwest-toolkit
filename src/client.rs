@@ -4,7 +4,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::{ApiError, Error};
 use crate::interval::RequestInterval;
 use crate::retry::{describe_wait, RetryPolicy};
-use crate::scope::Scope;
+use crate::rules::{Rules, Waits};
 use http::{HeaderMap, Method};
 use serde::Serialize;
 use std::future::Future;
@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
-use url::Url;
 
 tokio::task_local! {
     /// Set while an [`UnauthorizedHook`] runs in this task: a request the hook itself makes
@@ -161,9 +160,7 @@ pub struct Client {
     http: reqwest::Client,
     cookie: Mutex<Option<String>>,
     headers: Vec<(String, String)>,
-    retry: RetryPolicy,
-    interval: RequestInterval,
-    scope: Scope,
+    rules: Rules,
     last_request: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
     unauthorized: Unauthorized,
@@ -235,37 +232,48 @@ impl Client {
         }
     }
 
-    /// The retry policy: what is waited and how often.
+    /// The waits of every URL: the interval between requests and the retry policy, per pattern.
     #[must_use]
-    pub fn retry(&self) -> &RetryPolicy {
-        &self.retry
+    pub fn rules(&self) -> &Rules {
+        &self.rules
     }
 
-    /// Changes the retry policy; the next request uses the new one.
+    /// Changes the waits; the next request uses the new rules.
+    pub fn set_rules(&mut self, rules: Rules) {
+        self.rules = rules;
+    }
+
+    /// The rules, to change one in place (the next request uses the change).
+    pub fn rules_mut(&mut self) -> &mut Rules {
+        &mut self.rules
+    }
+
+    /// The retry policy every URL gets: the one of the `"*"` rule (nobody waits, when there
+    /// is none).
+    #[must_use]
+    pub fn retry(&self) -> RetryPolicy {
+        self.rules.waits_for_fallback().map_or_else(
+            || RetryPolicy::new().without_waits(),
+            |waits| waits.retry.clone(),
+        )
+    }
+
+    /// Changes the retry policy every URL gets (the next request uses it).
     pub fn retry_mut(&mut self) -> &mut RetryPolicy {
-        &mut self.retry
+        &mut self.rules.fallback_mut().retry
     }
 
-    /// The interval between this client's requests.
+    /// The interval every URL gets: the one of the `"*"` rule.
     #[must_use]
     pub fn interval(&self) -> RequestInterval {
-        self.interval
+        self.rules
+            .waits_for_fallback()
+            .map_or_else(RequestInterval::default, |waits| waits.interval)
     }
 
-    /// Changes the interval; the next request uses the new one.
+    /// Changes the interval every URL gets (the next request uses it).
     pub fn interval_mut(&mut self) -> &mut RequestInterval {
-        &mut self.interval
-    }
-
-    /// The URLs whose requests this client waits for.
-    #[must_use]
-    pub fn scope(&self) -> &Scope {
-        &self.scope
-    }
-
-    /// Changes which URLs this client waits for; the next request uses the new scope.
-    pub fn set_scope(&mut self, scope: Scope) {
-        self.scope = scope;
+        &mut self.rules.fallback_mut().interval
     }
 
     /// The clock waits go through (the real one unless a test replaced it).
@@ -409,13 +417,13 @@ impl Client {
     }
 
     /// Waits out the interval of this client, then records the request: called right
-    /// before every attempt goes out. A URL out of the client's scope is neither waited
-    /// for nor recorded, so it does not delay the requests that are in scope.
+    /// before every attempt goes out. A URL the rules leave out is neither waited for nor
+    /// recorded, so it does not delay the requests that are waited for.
     async fn wait_for_interval(&self, url: &str) {
-        if !self.waits_for(url) {
+        let Some(waits) = self.rules.waits_for(url) else {
             return;
-        }
-        let min = self.interval.min_interval;
+        };
+        let min = waits.interval.min_interval;
         let wait = {
             let last = *self.last_request.lock().unwrap_or_else(|e| e.into_inner());
             match last {
@@ -437,16 +445,7 @@ impl Client {
         (self.notifier)(message);
     }
 
-    /// Whether this client waits for `url` (its scope says so, or the URL cannot be read
-    /// and the client is careful).
-    fn waits_for(&self, url: &str) -> bool {
-        match Url::parse(url) {
-            Ok(url) => self.scope.applies(&url),
-            Err(_) => true,
-        }
-    }
-
-    /// Sends the request, waiting and sending it again as the policy says.
+    /// Sends the request, waiting and sending it again as the rules for its URL say.
     async fn execute(
         &self,
         method: Method,
@@ -455,14 +454,11 @@ impl Client {
         payload: Option<&Payload>,
         timeout: Option<Duration>,
     ) -> Result<Response, Error> {
-        let policy = self.retry.clone();
-        // A URL out of scope is sent without waiting: the interval, the backoff and the 429
-        // wait are all the policy's, so a policy with no durations is the whole of it.
-        let waited_for = self.waits_for(url);
-        let policy = if waited_for {
-            policy
-        } else {
-            policy.without_waits()
+        // A URL no rule names is sent without waiting: the interval, the backoff and the 429
+        // wait are all in the policy, so a policy with no durations is the whole of it.
+        let policy = match self.rules.waits_for(url) {
+            Some(waits) => waits.retry.clone(),
+            None => RetryPolicy::new().without_waits(),
         };
         let max_attempts = policy.max_attempts.max(1);
         // Attempts spent on 5xx and communication errors, and waits spent on 429, are counted apart.
@@ -656,9 +652,7 @@ pub struct ClientBuilder {
     user_agent: String,
     cookie: Option<String>,
     headers: Vec<(String, String)>,
-    retry: RetryPolicy,
-    interval: RequestInterval,
-    scope: Scope,
+    rules: Rules,
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
     clock: Arc<dyn Clock>,
@@ -674,9 +668,7 @@ impl Default for ClientBuilder {
             user_agent: default_user_agent(),
             cookie: None,
             headers: Vec::new(),
-            retry: RetryPolicy::default(),
-            interval: RequestInterval::default(),
-            scope: Scope::everything(),
+            rules: Rules::nothing(),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             read_timeout: Some(DEFAULT_READ_TIMEOUT),
             clock: Arc::new(SystemClock),
@@ -717,24 +709,28 @@ impl ClientBuilder {
         self
     }
 
-    /// The retry policy (default: [`RetryPolicy::default`]).
+    /// The waits of every URL (default: no rule, so nothing waits).
+    ///
+    /// A URL a rule matches is sent with that rule's waits; the most specific match wins.
+    #[must_use]
+    pub fn rules(mut self, rules: Rules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    /// The retry policy of every URL, in place of the `"*"` rule (default: none waits).
     #[must_use]
     pub fn retry(mut self, retry: RetryPolicy) -> Self {
-        self.retry = retry;
+        let interval = self.rules.interval_of_fallback().unwrap_or_default();
+        self.rules = self.rules.fallback(Waits { retry, interval });
         self
     }
 
-    /// The interval between this client's requests (default: none).
+    /// The interval between this client's requests, for every URL (default: none).
     #[must_use]
     pub fn interval(mut self, interval: RequestInterval) -> Self {
-        self.interval = interval;
-        self
-    }
-
-    /// The URLs whose requests the client waits for (default: all of them).
-    #[must_use]
-    pub fn scope(mut self, scope: Scope) -> Self {
-        self.scope = scope;
+        let retry = self.rules.retry_of_fallback().unwrap_or_default();
+        self.rules = self.rules.fallback(Waits { retry, interval });
         self
     }
 
@@ -853,9 +849,7 @@ impl ClientBuilder {
             http,
             cookie: Mutex::new(self.cookie.filter(|c| !c.is_empty())),
             headers: self.headers,
-            retry: self.retry,
-            interval: self.interval,
-            scope: self.scope,
+            rules: self.rules,
             last_request: Mutex::new(None),
             clock: self.clock,
             unauthorized: self.unauthorized,
