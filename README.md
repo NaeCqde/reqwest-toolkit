@@ -67,8 +67,8 @@ let client = Client::builder()
 - **URL の限定**: `on_unauthorized_for(["https://api.example.test/*"], hook)` のように、**URL 全体**に当てるパターンを書きます(`Result` を返すので `?` か `expect` で受けます)
   - `*` は「何文字でも」で、`/` も `?` も飲み込みます。それ以外はそのまま一致します
   - `"*"` — 全部(=`on_unauthorized`)
-  - `"https://api.example.test/*"` — そのホストの API だけ。`"https://api.example.test/1/*"` なら更に狭く、`"https://*.vrchat.cloud/*"` ならそのサブドメイン(`"https://vrchat.cloud/*"` はドメイン自身)。どちらも `https` かつポート無しに固定なので、`http://` や別ポートも受けたいときは `"*vrchat.cloud*"` を使います(下の注意のとおり、別のホストにも当たります)
-  - パターンは URL の文字列で、ホストの検査ではありません。`*` は `.` も `/` も `?` も飲み込むので、`"*vrchat.cloud*"` は `https://vrchat.cloud.evil.test/` や `https://evil.test/?next=vrchat.cloud` にも当たります。ホストを限定したいときはスキームとホストを固定してください
+  - `"https://api.example.test/*"` — そのホストの API だけ。`"https://api.example.test/1/*"` なら更に狭く、`"https://*.vrchat.cloud/*"` ならそのサブドメイン(`"https://vrchat.cloud/*"` はドメイン自身)。どれも `https` かつポート無しに固定なので、`http://` や別ポートも受けたいときは `"*vrchat.cloud*"` を使います(下の注意のとおり、別のホストにも当たります)
+  - パターンは URL の文字列で、ホストの検査ではありません。`*` は `.` も `/` も `?` も飲み込むので、`"*vrchat.cloud*"` は `https://vrchat.cloud.evil.test/` や `https://evil.test/?next=vrchat.cloud` にも当たります。**ホスト部分に `*` を使ったパターンも同じです**: `"https://*.vrchat.cloud/*"` は `https://evil.test/.vrchat.cloud/1` にも当たります(`*` が `/` を越えてパスまで飲み込むため)。ホストを限定したいときは、`*` をホストに入れず、`"https://api.vrchat.cloud/*"` のようにスキームとホストを字面で固定したパターンをホストごとに列挙してください
   - 空文字や空白だけのパターンは `Error::Pattern` になります(何も指さないフックは書いた人の意図ではないため)
   - URL は送るそのままの文字列と比べます(ホストの大文字と小文字は区別しません、というのは URL の書き方の話で、パターンは字面どおり)
 - フックが無い場合、**対象外の URL** が 401 を返した場合は、`Error::Unauthorized` で呼び出し元に返ります(クライアントはログインしません)

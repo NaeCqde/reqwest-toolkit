@@ -301,9 +301,11 @@ impl Client {
     ///
     /// A pattern is text, not a host check: `*` also matches `.`, `/` and `?`, so
     /// `"*vrchat.cloud*"` also matches `https://vrchat.cloud.evil.test/` and
-    /// `https://evil.test/?next=vrchat.cloud`. Anchor the scheme and the host, and use
-    /// `"https://*.vrchat.cloud/*"` (plus `"https://vrchat.cloud/*"` for the bare domain)
-    /// when the hook must only run for that domain.
+    /// `https://evil.test/?next=vrchat.cloud`. A `*` in the authority is no safer:
+    /// `"https://*.vrchat.cloud/*"` also matches `https://evil.test/.vrchat.cloud/1`,
+    /// because the `*` can run over the `/` and into the path. A hook that must only run for
+    /// one domain therefore needs a literal scheme and host (`"https://api.vrchat.cloud/*"`),
+    /// one pattern per host, with no `*` in the authority.
     ///
     /// A 401 the patterns do not cover — or when no hook was set at all — is
     /// [`Error::Unauthorized`] and the hook is not run, so a hook that logs in to one API is
@@ -746,11 +748,13 @@ impl ClientBuilder {
 
     /// The hook for a 401, but only for the requests whose URL matches one of `patterns`: `*`
     /// stands for any run of characters and everything else matches itself, over the whole URL
-    /// — `"https://api.example.test/*"` for one API, `"https://*.example.test/*"` for its
-    /// subdomains, `"*"` for every URL (see [`Client::on_unauthorized_for`]). A `*` also
-    /// matches `.`, `/` and `?`, so anchor the scheme and the host when the hook must not run
-    /// for another host. A 401 the patterns do not cover, or a 401 with no hook set, is
-    /// [`Error::Unauthorized`] and the hook is not run.
+    /// — `"https://api.example.test/*"` for one API, `"*"` for every URL (see
+    /// [`Client::on_unauthorized_for`]). A `*` also matches `.`, `/` and `?`, so a pattern is
+    /// not a host check: `"*example.test*"` and `"https://*.example.test/*"` can both match
+    /// another host whose path contains that text. When the hook must not run for another
+    /// host, keep `*` out of the authority and give one pattern per literal host. A 401 the
+    /// patterns do not cover, or a 401 with no hook set, is [`Error::Unauthorized`] and the
+    /// hook is not run.
     ///
     /// # Errors
     ///
@@ -1228,10 +1232,9 @@ mod pattern_tests {
     }
 
     #[test]
-    fn an_unanchored_pattern_is_not_a_host_check() {
+    fn a_star_in_the_authority_is_not_a_host_check() {
         // `*` is a character wildcard, not a host boundary: it is also happy with the dots
-        // of another host and with the path or query. This is why the documentation anchors
-        // the scheme and the host for a hook that must only run for one domain.
+        // of another host and with the path or query.
         assert!(matches(
             "*vrchat.cloud*",
             "https://vrchat.cloud.evil.test/1"
@@ -1240,10 +1243,25 @@ mod pattern_tests {
             "*vrchat.cloud*",
             "https://evil.test/?next=vrchat.cloud"
         ));
-        // Anchoring the scheme and the host keeps those other URLs out.
+        // Anchoring the scheme and the host is not enough while the host itself has a `*`:
+        // it can run over the `/` and into the path of another host.
+        assert!(matches(
+            "https://*.vrchat.cloud/*",
+            "https://evil.test/.vrchat.cloud/1"
+        ));
+        // A host that only has the name as a prefix is still kept out.
         assert!(!matches(
             "https://*.vrchat.cloud/*",
             "https://vrchat.cloud.evil.test/1"
+        ));
+        assert!(matches(
+            "https://*.example.test/*",
+            "https://evil.test/.example.test/x"
+        ));
+        // A literal scheme and host is a host check: the URL has to start with it.
+        assert!(!matches(
+            "https://api.vrchat.cloud/*",
+            "https://evil.test/.api.vrchat.cloud/1"
         ));
         assert!(!matches(
             "https://vrchat.cloud/*",
