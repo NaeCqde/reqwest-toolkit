@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// **The default waits for nothing**: every duration is zero, so a request goes out as soon
 /// as it is made, a 5xx or a communication error is sent again at once, and a 429 is an
 /// error at once (no `Retry-After` is waited out). A caller that wants the API to be spared
-/// sets the waits it wants — `client.retry_mut().rate_limit_wait = ..`.
+/// sets the waits it wants — `client.rules_mut().fallback_mut().retry.rate_limit_wait = ..`.
 ///
 /// Two kinds of waiting are told apart:
 ///

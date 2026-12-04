@@ -29,7 +29,7 @@ async fn main() -> Result<(), Error> {
 | 429(レート制限) | 待たない(その場で `Error::Api(429)`)。`rate_limit_wait` を入れると `Retry-After`(余裕 `retry_after_margin`、上限 `retry_after_max`)または `rate_limit_wait` を待ち、`rate_limit_tries` 回まで | `RetryPolicy::{rate_limit_wait, rate_limit_tries, retry_after_margin, retry_after_max}` |
 | 5xx・通信の失敗 | 間隔ゼロで 3 回まで(待たずに送り直す)。`base_delay` を入れるとそこから指数バックオフ | `RetryPolicy::{max_attempts, base_delay, max_delay, jitter}` |
 | 401(セッション切れ) | フックがあれば 1 度だけ実行 | `ClientBuilder::unauthorized`(呼び出し元に任せる)/ `on_unauthorized_for`(URL のパターンを限定) |
-| リクエストの間隔 | 無効 | `RequestInterval::every` / `ClientBuilder::interval` |
+| リクエストの間隔 | 無効 | `Waits` の `interval`(`RequestInterval::new`)。`ClientBuilder::rules` / `Client::rules_mut` で規則ごとに決めます |
 | 待ち時間の計測 | 実時間 | `ClientBuilder::clock`(テスト用の時計に差し替えられる) |
 | 待ちの通知 | `eprintln!` | `ClientBuilder::notifier` |
 

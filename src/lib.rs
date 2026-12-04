@@ -1,8 +1,8 @@
 //! An async HTTP client for one REST API: retries, 429 handling, a request interval.
 //!
 //! Everything that goes to the API goes through a [`Client`]: one client is one session
-//! (its `Cookie` header and the headers it was given), one retry policy and one request
-//! interval. The client only carries requests and answers — what the API answers is the
+//! (its `Cookie` header and the headers it was given) and one set of waits per URL pattern
+//! ([`Rules`]: the retry policy and the request interval of each URL). The client only carries requests and answers — what the API answers is the
 //! business of the caller.
 //!
 //! ```no_run
