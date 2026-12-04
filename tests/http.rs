@@ -1032,3 +1032,44 @@ async fn a_429_a_no_rule_waits_for_is_an_error_at_once() {
         "nothing is waited for a URL no rule names"
     );
 }
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_answer_arrives_in_pieces() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(200).body("hello, world"));
+    let client = client(&server, clock);
+
+    let mut answer = client
+        .get("/transfer")
+        .send_stream()
+        .await
+        .expect("send_stream");
+
+    assert_eq!(answer.status(), 200);
+    assert_eq!(answer.content_length(), Some(12));
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.expect("a chunk") {
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"hello, world");
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_answer_that_is_not_a_2xx_is_an_error() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(404).body("no such thing"));
+    let client = client(&server, clock);
+
+    let error = client
+        .get("/missing")
+        .send_stream()
+        .await
+        .expect_err("a 404 is not an answer");
+
+    assert_eq!(error.status(), Some(404));
+    assert!(error.to_string().contains("no such thing"));
+}
