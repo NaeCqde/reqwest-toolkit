@@ -812,7 +812,7 @@ async fn a_401_with_no_hook_at_all_is_the_callers() {
 }
 
 #[tokio::test]
-async fn a_hook_for_a_service_with_no_dot_runs_for_that_host() {
+async fn a_hook_for_a_url_runs_for_that_url() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));
     server.reply(Reply::new(401));
@@ -822,15 +822,21 @@ async fn a_hook_for_a_service_with_no_dot_runs_for_that_host() {
 
     let hook_calls = Arc::clone(&calls);
     let mut client = Client::builder().quiet().clock(Arc::clone(&clock)).build();
-    // `localhost` has no dot, like the service name of a compose network (`http://api:8080/`).
-    client.on_unauthorized_for(["http://localhost:8080/", "127.0.0.1"], move |client| {
-        let hook_calls = Arc::clone(&hook_calls);
-        Box::pin(async move {
-            hook_calls.fetch_add(1, Ordering::SeqCst);
-            client.set_cookie("auth=new");
-            Ok(())
-        })
-    });
+    // The port is known only after the server starts, so the pattern takes any.
+    client
+        .on_unauthorized_for(
+            ["http://localhost:*/*", "http://127.0.0.1:*/*"],
+            move |client| {
+                let hook_calls = Arc::clone(&hook_calls);
+                Box::pin(async move {
+                    hook_calls.fetch_add(1, Ordering::SeqCst);
+                    client.set_cookie("auth=new");
+                    Ok(())
+                })
+            },
+        )
+        .expect("a pattern");
+
     client.set_cookie("auth=old");
 
     let url = format!("http://localhost:{port}/x");
@@ -882,10 +888,12 @@ async fn a_401_from_another_host_does_not_run_the_hook() {
 
     let hook_calls = Arc::clone(&calls);
     let mut client = Client::builder().quiet().clock(Arc::clone(&clock)).build();
-    client.on_unauthorized_for(["api.example.test"], move |_| {
-        hook_calls.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
-    });
+    client
+        .on_unauthorized_for(["https://api.example.test/*"], move |_| {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        })
+        .expect("a pattern");
     client.set_cookie("auth=old");
 
     // The client is given a full URL on a host the hook is not for.
@@ -910,7 +918,7 @@ async fn a_hook_set_on_the_builder_runs_for_its_host() {
         .cookie("auth=old")
         .quiet()
         .clock(Arc::clone(&clock))
-        .on_unauthorized_for(["127.0.0.1"], move |client| {
+        .on_unauthorized_for(["http://127.0.0.1:*/*"], move |client| {
             let hook_calls = Arc::clone(&hook_calls);
             Box::pin(async move {
                 hook_calls.fetch_add(1, Ordering::SeqCst);
@@ -918,6 +926,7 @@ async fn a_hook_set_on_the_builder_runs_for_its_host() {
                 Ok(())
             })
         })
+        .expect("a pattern")
         .build();
 
     let answer = client.get("/x").send().await.expect("sent again");
