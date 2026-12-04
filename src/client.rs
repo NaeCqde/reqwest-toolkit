@@ -61,94 +61,73 @@ pub enum Unauthorized {
     Caller,
 }
 
-/// A hook and the hosts it is for.
+/// A hook and the URLs it is for.
 struct Hook {
-    /// What the caller passed to `on_unauthorized_for`, parsed: `*` is everybody, an entry
-    /// that starts with `.` or `*.` is a domain and everything under it, and anything else is
-    /// one host exactly — an IP, a name with no dot (`http://api/` in a compose network), or a
-    /// fully qualified name. A `host:port`, a URL and a `[::1]` form are accepted as well.
-    domains: Vec<Domain>,
+    /// The patterns the caller passed to `on_unauthorized_for`, trimmed: each is matched
+    /// against the whole URL the request goes to (see [`glob`]). `"*"` is every URL.
+    patterns: Vec<String>,
     run: Arc<UnauthorizedHook>,
 }
 
 impl Hook {
-    /// Whether this hook is for `host` (`None` when the URL has none, as with a `file:` URL).
-    fn applies_to(&self, host: Option<&str>) -> bool {
-        match host {
-            None => false,
-            Some(host) => self.domains.iter().any(|domain| domain.matches(host)),
-        }
+    /// Whether this hook is for `url`, the URL the request was sent to.
+    fn applies_to(&self, url: &str) -> bool {
+        self.patterns.iter().any(|pattern| glob(pattern, url))
     }
 }
 
-/// What one entry of `on_unauthorized_for` names.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Domain {
-    /// `*`: every host.
-    Any,
-    /// One host, matched exactly. An IP is this (a `127.0.0.1` entry never matches
-    /// `127.0.0.2`), and so is a name with no dot in it, which is what a Docker service is
-    /// called (`http://api:8080/` has the host `api`).
-    Host(String),
-    /// A domain and everything under it: `.example.test` or `*.example.test`.
-    Suffix(String),
-}
-
-impl Domain {
-    /// Reads one entry: `*`, a domain (`.example.test`, `*.example.test`), or one host, which
-    /// may be written as a `host:port`, as a URL or with the brackets of an IPv6 address.
-    fn parse(entry: &str) -> Self {
-        let entry = entry.trim();
-        if entry == "*" {
-            return Self::Any;
-        }
-        if let Some(rest) = entry.strip_prefix("*.") {
-            return Self::Suffix(host_only(rest));
-        }
-        if let Some(rest) = entry.strip_prefix('.') {
-            return Self::Suffix(host_only(rest));
-        }
-        Self::Host(host_only(entry))
-    }
-
-    /// Whether this entry is for `host` (already lower case, as [`host_of`] returns it).
-    fn matches(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        match self {
-            Self::Any => true,
-            Self::Host(this) => host == *this,
-            Self::Suffix(suffix) => host == *suffix || host.ends_with(&format!(".{suffix}")),
+/// Whether `pattern` matches `url`: `*` stands for any run of characters (none at all too, `/`
+/// and `?` included) and everything else matches itself, so `https://api.example.test/*` covers
+/// one API and leaves every other host alone, and `*` covers everything. The whole URL is
+/// matched — scheme, host, path and query — and it is compared as it is sent, character for
+/// character (a host is written in the same case in both).
+fn glob(pattern: &str, url: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let url: Vec<char> = url.chars().collect();
+    let (mut p, mut u) = (0, 0);
+    // The last star, and the URL position it matched up to: on a dead end, back up to it and
+    // let it swallow one more character.
+    let mut star = None;
+    let mut from = 0;
+    while u < url.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some(p);
+            from = u;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == url[u] {
+            p += 1;
+            u += 1;
+        } else if let Some(at) = star {
+            p = at + 1;
+            from += 1;
+            u = from;
+        } else {
+            return false;
         }
     }
+    // A star at the end of the pattern is happy with nothing.
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
-/// The host an entry names: its URL's host when it is a URL, otherwise the entry itself with a
-/// port and the brackets of an IPv6 address taken off, in lower case.
-fn host_only(entry: &str) -> String {
-    let entry = entry.trim();
-    let host = if entry.contains("://") {
-        host_of(entry).unwrap_or_default()
-    } else {
-        entry.to_string()
-    };
-    // `[::1]` and `[::1]:8080` say the host, not the brackets.
-    let host = match host.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
-        Some((inside, _)) => inside.to_string(),
-        None => host,
-    };
-    // A bare IPv6 address has several colons and no port after it.
-    let host = if host.matches(':').count() == 1 {
-        host.split(':').next().unwrap_or_default().to_string()
-    } else {
-        host
-    };
-    host.trim().to_ascii_lowercase()
-}
-
-/// The host of an absolute URL, in lower case.
-fn host_of(url: &str) -> Option<String> {
-    let uri: http::Uri = url.parse().ok()?;
-    uri.host().map(str::to_ascii_lowercase)
+/// Reads the patterns of a hook, trimmed, refusing one that names nothing.
+fn read_patterns<I, S>(entries: I) -> Result<Vec<String>, Error>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut patterns = Vec::new();
+    for entry in entries {
+        let entry = entry.into();
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Pattern(entry));
+        }
+        patterns.push(trimmed.to_string());
+    }
+    Ok(patterns)
 }
 
 /// Where the client tells what it waits for.
@@ -285,9 +264,9 @@ impl Client {
     /// request is sent once more with the cookie that was put on this client.
     ///
     /// It is called at most once per request, and never for a 401 to a request that is
-    /// itself made from inside the hook (that 401 is the hook's own answer). Without a
-    /// hook (or with [`Unauthorized::Caller`], when no hook applies to the host, when the
-    /// request carried no cookie, or for the hook's own 401), a 401 is
+    /// itself made from inside the hook (that 401 is the hook's own answer). Without a hook,
+    /// with [`Unauthorized::Caller`], when the hook's patterns do not cover the URL, when the
+    /// request carried no cookie, or for the hook's own 401, a 401 is
     /// [`Error::Unauthorized`] and the caller decides.
     ///
     /// Requests that are answered 401 at the same time share one call: the first one runs
@@ -306,17 +285,29 @@ impl Client {
             + Sync
             + 'static,
     {
-        self.on_unauthorized_for(["*"], hook);
+        self.on_unauthorized_for(["*"], hook)
+            .expect("\"*\" names every URL");
     }
 
-    /// Like [`on_unauthorized`](Self::on_unauthorized), but only for a 401 from these hosts:
-    /// `"*"` for anybody, `".example.test"` or `"*.example.test"` for a domain and its
-    /// subdomains, and anything else for exactly that host — `"api.example.test"`, an IP
-    /// (`"127.0.0.1"`, `"[::1]"`), or the name of a service with no dot in it
-    /// (`"http://api:8080/"`, `"api"`). A 401 from another host — or when no hook was set at
-    /// all — is [`Error::Unauthorized`] and the hook is not run, so a hook that logs in to one
-    /// API is not run because another host answered 401.
-    pub fn on_unauthorized_for<I, S, F>(&mut self, domains: I, hook: F)
+    /// Like [`on_unauthorized`](Self::on_unauthorized), but only for the requests whose URL
+    /// matches one of `patterns`: `*` stands for any run of characters, and everything else
+    /// matches itself.
+    ///
+    /// The whole URL is matched, so the host and the path can both be named:
+    /// `"https://api.example.test/*"` covers that API and leaves every other host alone,
+    /// `"https://api.example.test/1/*"` one part of it, and `"*vrchat.cloud*"` anything on
+    /// that domain, scheme and port aside. `"*"` is every URL, which is what
+    /// [`on_unauthorized`](Self::on_unauthorized) sets. A pattern that names nothing (empty,
+    /// or only spaces) is an error: the hook would never run.
+    ///
+    /// A 401 the patterns do not cover — or when no hook was set at all — is
+    /// [`Error::Unauthorized`] and the hook is not run, so a hook that logs in to one API is
+    /// not run because another API answered 401.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Pattern`] when a pattern is empty or only spaces.
+    pub fn on_unauthorized_for<I, S, F>(&mut self, patterns: I, hook: F) -> Result<(), Error>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -326,12 +317,10 @@ impl Client {
             + 'static,
     {
         self.hook = Some(Hook {
-            domains: domains
-                .into_iter()
-                .map(|domain| Domain::parse(&domain.into()))
-                .collect(),
+            patterns: read_patterns(patterns)?,
             run: Arc::new(hook),
         });
+        Ok(())
     }
 
     /// Sets where waits are reported (never waits that are not taken).
@@ -428,7 +417,6 @@ impl Client {
         timeout: Option<Duration>,
     ) -> Result<Response, Error> {
         let policy = self.retry.clone();
-        let host = host_of(url);
         let max_attempts = policy.max_attempts.max(1);
         // Attempts spent on 5xx and communication errors, and waits spent on 429, are counted apart.
         let mut retries = 0u32;
@@ -489,10 +477,7 @@ impl Client {
                             && !relogged
                             && !cookie.is_empty()
                             && !in_hook()
-                            && self
-                                .hook
-                                .as_ref()
-                                .is_some_and(|hook| hook.applies_to(host.as_deref()));
+                            && self.hook.as_ref().is_some_and(|hook| hook.applies_to(url));
                         if renew {
                             let hook = self
                                 .hook
@@ -741,7 +726,7 @@ impl ClientBuilder {
         self
     }
 
-    /// The hook for a 401, for every host (see [`Client::on_unauthorized`]).
+    /// The hook for a 401, for every URL (see [`Client::on_unauthorized`]).
     #[must_use]
     pub fn on_unauthorized<F>(self, hook: F) -> Self
     where
@@ -751,15 +736,19 @@ impl ClientBuilder {
             + 'static,
     {
         self.on_unauthorized_for(["*"], hook)
+            .expect("\"*\" names every URL")
     }
 
-    /// The hook for a 401, but only for these hosts: `"*"` for anybody, `".example.test"` or
-    /// `"*.example.test"` for a domain and its subdomains, and anything else for exactly that
-    /// host (an IP, a name with no dot in it such as a Docker service, a fully qualified
-    /// name). A `host:port` and a whole URL are accepted too. A 401 from another host, or a
-    /// 401 with no hook set, is [`Error::Unauthorized`] and the hook is not run.
-    #[must_use]
-    pub fn on_unauthorized_for<I, S, F>(mut self, domains: I, hook: F) -> Self
+    /// The hook for a 401, but only for the requests whose URL matches one of `patterns`: `*`
+    /// stands for any run of characters and everything else matches itself, over the whole URL
+    /// — `"https://api.example.test/*"` for one API, `"*vrchat.cloud*"` for a domain, `"*"`
+    /// for every URL (see [`Client::on_unauthorized_for`]). A 401 the patterns do not cover,
+    /// or a 401 with no hook set, is [`Error::Unauthorized`] and the hook is not run.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Pattern`] when a pattern is empty or only spaces.
+    pub fn on_unauthorized_for<I, S, F>(mut self, patterns: I, hook: F) -> Result<Self, Error>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -769,13 +758,10 @@ impl ClientBuilder {
             + 'static,
     {
         self.hook = Some(Hook {
-            domains: domains
-                .into_iter()
-                .map(|domain| Domain::parse(&domain.into()))
-                .collect(),
+            patterns: read_patterns(patterns)?,
             run: Arc::new(hook),
         });
-        self
+        Ok(self)
     }
 
     /// Makes the client.
@@ -1141,111 +1127,148 @@ mod tests {
 }
 
 #[cfg(test)]
-mod domain_tests {
+#[cfg(test)]
+mod pattern_tests {
     use super::*;
 
-    fn matches(entry: &str, host: &str) -> bool {
-        Domain::parse(entry).matches(host)
+    const API: &str = "https://api.example.test/1/users/me";
+
+    fn matches(pattern: &str, url: &str) -> bool {
+        glob(pattern, url)
+    }
+
+    fn a_hook(patterns: &[&str]) -> Hook {
+        let run: Arc<UnauthorizedHook> = Arc::new(|_: &Client| Box::pin(async { Ok(()) }));
+        Hook {
+            patterns: patterns.iter().map(|p| (*p).to_string()).collect(),
+            run,
+        }
     }
 
     #[test]
-    fn a_domain_matches_itself_and_its_subdomains() {
-        assert!(matches(".example.test", "example.test"));
-        assert!(matches(".example.test", "api.example.test"));
-        assert!(matches(".example.test", "a.b.example.test"));
-        assert!(matches(".example.test", "API.Example.Test"));
-        assert!(!matches(".example.test", "notexample.test"));
-        assert!(!matches(".example.test", "example.test.evil"));
+    fn one_star_is_every_url() {
+        assert!(matches("*", API));
+        assert!(matches("*", "http://127.0.0.1:8080/x"));
+        assert!(matches("*", "http://api/x"));
+        assert!(matches("*", "https://[::1]/x"));
+        // A star matches nothing at all, too.
+        assert!(matches("*", ""));
     }
 
     #[test]
-    fn a_starred_domain_is_the_same_as_a_dotted_one() {
-        assert_eq!(
-            Domain::parse("*.example.test"),
-            Domain::parse(".example.test")
-        );
-        assert!(matches("*.example.test", "api.example.test"));
-        assert!(matches("*.example.test", "example.test"));
-        assert!(!matches("*.example.test", "notexample.test"));
+    fn a_url_pattern_covers_only_its_own_prefix() {
+        assert!(matches("https://api.example.test/*", API));
+        assert!(matches(
+            "https://api.example.test/*",
+            "https://api.example.test/"
+        ));
+        // The pattern says what it means: the `/` after the host is part of it.
+        assert!(!matches(
+            "https://api.example.test/*",
+            "https://api.example.test"
+        ));
+        assert!(matches(
+            "https://api.example.test*",
+            "https://api.example.test"
+        ));
+        assert!(!matches(
+            "https://api.example.test/*",
+            "https://www.api.example.test/1"
+        ));
+        assert!(!matches(
+            "https://api.example.test/*",
+            "https://api.example.test.evil/1"
+        ));
+        assert!(!matches(
+            "https://api.example.test/*",
+            "http://api.example.test/1"
+        ));
     }
 
     #[test]
-    fn one_host_matches_only_itself() {
-        assert!(matches("api.example.test", "api.example.test"));
-        assert!(matches("api.example.test", "API.example.test"));
-        assert!(!matches("api.example.test", "www.api.example.test"));
-        assert!(!matches("api.example.test", "example.test"));
+    fn the_path_can_be_named_too() {
+        assert!(matches("https://api.example.test/1/*", API));
+        assert!(!matches("https://api.example.test/2/*", API));
+        assert!(matches("*/users/me", API));
+        assert!(!matches("*/users/you", API));
+        assert!(matches("https://api.example.test/1/users/*", API));
+        assert!(!matches("https://api.example.test/1/users", API));
     }
 
     #[test]
-    fn an_ip_is_one_host() {
-        assert!(matches("127.0.0.1", "127.0.0.1"));
-        assert!(!matches("127.0.0.1", "127.0.0.2"));
-        assert!(!matches("127.0.0.1", "127.0.0.1.evil.test"));
-        // IPv6, with or without the brackets of a URL, and with a port.
-        assert!(matches("[::1]", "::1"));
-        assert!(matches("::1", "::1"));
-        assert!(matches("http://[::1]:8080/", "::1"));
-        assert!(!matches("[::1]", "::2"));
+    fn a_star_inside_the_pattern_matches_any_run() {
+        assert!(matches(
+            "*vrchat.cloud*",
+            "https://api.vrchat.cloud/1/auth/user"
+        ));
+        assert!(matches("https://*.example.test/*", API));
+        assert!(matches("https://*/*users/*", API));
+        assert!(!matches("https://*/*/you", API));
+        // Two stars in a row, and a star that has to give back characters.
+        assert!(matches("**", API));
+        assert!(matches("*a*b*", "xxaxxbxx"));
+        assert!(!matches("*a*b*c*", "xxaxxbxx"));
     }
 
     #[test]
-    fn a_service_with_no_dot_is_one_host() {
-        // A Docker service is reached as `http://api:8080/`: the host has no dot at all.
-        assert!(matches("api", "api"));
-        assert!(matches("http://api:8080/", "api"));
-        assert!(matches("api:8080", "api"));
-        assert!(matches("API", "api"));
-        assert!(!matches("api", "api.example.test"));
-        assert!(!matches("api", "web"));
-        // A dot is what separates one host from a domain, not the length of the name.
-        assert!(!matches("api.example.test", "api"));
+    fn everything_but_the_star_matches_itself() {
+        assert!(matches(API, API));
+        assert!(!matches("https://api.example.test/1", API));
+        assert!(!matches("https://api.example.test/1/users/me/", API));
+        // `?` is a character of the URL (the query), not a wildcard.
+        let asked = "https://api.example.test/1/users?n=1";
+        assert!(matches(asked, asked));
+        assert!(!matches("https://api.example.test/1/user?", asked));
     }
 
     #[test]
-    fn a_url_or_a_port_names_its_host() {
+    fn a_pattern_that_names_nothing_is_an_error() {
         assert_eq!(
-            Domain::parse("https://api.example.test/1"),
-            Domain::Host("api.example.test".into())
+            read_patterns([""]).unwrap_err(),
+            Error::Pattern(String::new())
         );
         assert_eq!(
-            Domain::parse("api.example.test:8443"),
-            Domain::Host("api.example.test".into())
+            read_patterns(["  "]).unwrap_err(),
+            Error::Pattern("  ".into())
         );
         assert_eq!(
-            Domain::parse(" Example.Test "),
-            Domain::Host("example.test".into())
+            read_patterns(["", "*"]).unwrap_err(),
+            Error::Pattern(String::new())
         );
+        // Around the edges the spaces are dropped, not the pattern.
+        assert_eq!(read_patterns([" * "]).unwrap(), vec!["*".to_string()]);
         assert_eq!(
-            Domain::parse(".Example.Test"),
-            Domain::Suffix("example.test".into())
+            read_patterns(["https://api.example.test/*"]).unwrap(),
+            vec!["https://api.example.test/*".to_string()]
         );
-        assert_eq!(Domain::parse("*"), Domain::Any);
     }
 
     #[test]
-    fn the_star_is_everybody() {
-        assert!(matches("*", "api.example.test"));
-        assert!(matches("*", "127.0.0.1"));
-        assert!(matches("*", "api"));
-        assert!(matches("*", "::1"));
+    fn setting_a_pattern_that_names_nothing_is_refused() {
+        let mut client = Client::builder()
+            .base_url("https://api.example.test")
+            .build();
+        assert!(client
+            .on_unauthorized_for([""], |_: &Client| Box::pin(async { Ok(()) }))
+            .is_err());
+        assert!(client
+            .on_unauthorized_for(["https://api.example.test/*"], |_: &Client| Box::pin(
+                async { Ok(()) }
+            ))
+            .is_ok());
     }
 
     #[test]
-    fn the_host_of_a_url_is_its_host() {
-        assert_eq!(
-            host_of("https://API.example.test/api/1/users/me").as_deref(),
-            Some("api.example.test")
-        );
-        assert_eq!(
-            host_of("http://127.0.0.1:8080/x").as_deref(),
-            Some("127.0.0.1")
-        );
-        assert_eq!(
-            host_of("https://example.test:8443/"),
-            host_of("https://example.test/")
-        );
-        // A path (never the case for a request: the client makes every URL absolute).
-        assert_eq!(host_of("/api/1/users/me"), None);
+    fn a_hook_applies_to_the_urls_its_patterns_cover() {
+        let hook = a_hook(&["https://api.example.test/*"]);
+        assert!(hook.applies_to(API));
+        assert!(!hook.applies_to("https://other.example.test/1"));
+        // Any one pattern is enough.
+        let hook = a_hook(&[
+            "https://other.example.test/*",
+            "https://api.example.test/1/*",
+        ]);
+        assert!(hook.applies_to(API));
+        assert!(!hook.applies_to("https://api.example.test/2/x"));
     }
 }
