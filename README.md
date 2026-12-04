@@ -104,6 +104,12 @@ let mut client = reqwest_toolkit::Client::builder()
 - 対象外のリクエストは**間隔の記録にも残りません**(自由な URL を 1 回送っても、待つ側の間隔を押し広げない)
 - 403/429 も対象外ならその場でエラー、5xx の再送も待たずに行います
 
+## 転送まわり
+
+- HTTP/2(`http2`)と TLS は `rustls`(webpki のルート証明書)
+- 応答の圧縮 `gzip` / `brotli` / `deflate` / `zstd` をすべて有効にしている(要求に `Accept-Encoding` を付け、受け取った本文は復号される)
+- HTTP/3 は有効にしていない(reqwest の `http3` は `--cfg reqwest_unstable` が要るため)
+
 ## 使っている側
 
 - [`vrchat-toolkit`](https://github.com/NaeCqde/vrchat-toolkit) — `crates/vrchat-api` がこのクレートの薄い層(VRChat のベース URL と `User-Agent`)です
