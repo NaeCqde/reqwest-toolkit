@@ -75,6 +75,35 @@ let client = Client::builder()
 - フックが無い場合、**対象外の URL** が 401 を返した場合は、`Error::Unauthorized` で呼び出し元に返ります(クライアントはログインしません)
 - 401 が同時に何本も来ても、**ログインは 1 回**です(下の「何をするか」の記述と同じ)。フック自身が出すリクエストの 401 は `Error::Unauthorized` になり、フックには戻りません
 
+## どの URL で待つか
+
+待ちは**クライアント全体**にかかります(`base_url` の下だけではない。絶対 URL で送ったものも同じ)。
+URL で絞りたいときは `Scope` を渡します。パターンは [URLPattern](https://urlpattern.spec.whatwg.org/) の書式で、**先に当たったルールが決め**、どれも当たらない URL は対象外(待たない)です。
+
+```rust
+use std::time::Duration;
+use reqwest_toolkit::{RequestInterval, Scope};
+
+# fn build(server: &str) -> Result<(), reqwest_toolkit::PatternError> {
+let mut client = reqwest_toolkit::Client::builder()
+    .base_url("https://api.vrchat.cloud")
+    .interval(RequestInterval::new(Duration::from_secs(1)))
+    // API だけ待ち、S3 への上げ下げと `status` は待たない
+    .scope(
+        Scope::nothing()
+            .exclude("https://api.vrchat.cloud/api/1/status")?
+            .include("https://api.vrchat.cloud/*")?,
+    )
+    .build()?;
+# Ok(())
+# }
+```
+
+- `"*"` は**どの位置に書いても最後**に回ります(全部に当たるので、例外より後ろで受ける)
+- `"https://api.vrchat.cloud/*"` はそのホストだけ、`"https://*.vrchat.cloud/*"` はサブドメイン、`"/api/*"` のような書き方は不可(スキームか `base_url` が要る)
+- 対象外のリクエストは**間隔の記録にも残りません**(自由な URL を 1 回送っても、待つ側の間隔を押し広げない)
+- 403/429 も対象外ならその場でエラー、5xx の再送も待たずに行います
+
 ## 使っている側
 
 - [`vrchat-toolkit`](https://github.com/NaeCqde/vrchat-toolkit) — `crates/vrchat-api` がこのクレートの薄い層(VRChat のベース URL と `User-Agent`)です
