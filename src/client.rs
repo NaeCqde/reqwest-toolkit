@@ -588,8 +588,10 @@ impl Client {
 
     /// Sends and hands the body back unread (feature `stream`).
     ///
-    /// The rules' interval and the 401 hook apply to the head of the answer. The body is not
-    /// retried: a caller that got part of it decides what to do.
+    /// Everything up to the head of the answer follows the same rules as [`Client::execute`]:
+    /// the interval, the 401 hook, a 429 waited out, a 5xx or a communication error backed off
+    /// and tried again. Once a 2xx has arrived the body is the caller's: it is never read for
+    /// them, so it is not retried either — a body that breaks off is `Error::Transport`.
     ///
     /// # Errors
     ///
@@ -604,46 +606,109 @@ impl Client {
         payload: Option<&Payload>,
         timeout: Option<Duration>,
     ) -> Result<StreamResponse, Error> {
+        let policy = match self.rules.waits_for(url) {
+            Some(waits) => waits.retry.clone(),
+            None => RetryPolicy::new().without_waits(),
+        };
+        let max_attempts = policy.max_attempts.max(1);
+        let mut retries = 0u32;
+        let mut waited_429 = 0u32;
         let mut relogged = false;
         loop {
             self.wait_for_interval(url).await;
             let seen = self.generation.load(Ordering::SeqCst);
             let cookie = self.cookie().unwrap_or_default();
-            let response = self
+            let response = match self
                 .stream_once(&method, url, headers, payload, timeout, &cookie)
-                .await?;
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    if retries + 1 < max_attempts {
+                        retries += 1;
+                        let wait = policy.backoff(retries);
+                        self.notice(&format!(
+                            "the request to {url} failed ({}): waiting {} before trying again ({}/{})",
+                            error,
+                            describe_wait(wait),
+                            retries + 1,
+                            max_attempts
+                        ));
+                        self.clock.sleep(wait).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
             let status = response.status().as_u16();
+            let answer_headers = response.headers().clone();
             if (200..300).contains(&status) {
-                let headers = response.headers().clone();
                 return Ok(StreamResponse {
                     status,
-                    headers,
+                    headers: answer_headers,
                     inner: response,
                 });
             }
-            if status == 401
-                && !relogged
-                && !cookie.is_empty()
-                && !in_hook()
-                && self.unauthorized == Unauthorized::Hook
-                && self.hook.as_ref().is_some_and(|hook| hook.applies_to(url))
+            // The head says what to do; the body of a 429 or a 5xx is not needed for it.
+            if status == 429
+                && !policy.rate_limit_wait.is_zero()
+                && waited_429 < policy.rate_limit_tries
             {
-                relogged = true;
-                let hook = self
-                    .hook
-                    .as_ref()
-                    .map(|hook| Arc::clone(&hook.run))
-                    .expect("a hook that applies");
-                let logged_in = self.relogin.lock().await;
-                if self.generation.load(Ordering::SeqCst) == seen {
-                    match IN_HOOK.scope((), hook(self)).await {
-                        Ok(()) => {
-                            self.generation.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Err(error) => return Err(error),
+                waited_429 += 1;
+                let said = policy.retry_after(&answer_headers);
+                let wait = said.unwrap_or(policy.rate_limit_wait);
+                self.notice(&format!(
+                    "the server answered 429 (too many requests) to {url}: waiting {} before trying again ({}/{}){}",
+                    describe_wait(wait),
+                    waited_429,
+                    policy.rate_limit_tries,
+                    if said.is_some() {
+                        " as the answer says (Retry-After)"
+                    } else {
+                        ""
                     }
+                ));
+                drop(response);
+                self.clock.sleep(wait).await;
+                continue;
+            }
+            if status == 401 {
+                let renew = self.unauthorized == Unauthorized::Hook
+                    && !relogged
+                    && !cookie.is_empty()
+                    && !in_hook()
+                    && self.hook.as_ref().is_some_and(|hook| hook.applies_to(url));
+                if renew {
+                    let hook = self
+                        .hook
+                        .as_ref()
+                        .map(|hook| Arc::clone(&hook.run))
+                        .expect("a hook that applies");
+                    relogged = true;
+                    let logged_in = self.relogin.lock().await;
+                    if self.generation.load(Ordering::SeqCst) == seen {
+                        match IN_HOOK.scope((), hook(self)).await {
+                            Ok(()) => {
+                                self.generation.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    drop(logged_in);
+                    continue;
                 }
-                drop(logged_in);
+            }
+            if (500..600).contains(&status) && retries + 1 < max_attempts {
+                retries += 1;
+                let wait = policy.backoff(retries);
+                self.notice(&format!(
+                    "the server answered {status} to {url}: waiting {} before trying again ({}/{})",
+                    describe_wait(wait),
+                    retries + 1,
+                    max_attempts
+                ));
+                drop(response);
+                self.clock.sleep(wait).await;
                 continue;
             }
             // The body of an answer that is not an answer carries the message.
@@ -665,6 +730,8 @@ impl Client {
         }
     }
 
+    /// Builds one attempt: the URL, the headers (the cookie only to the API's own origin) and
+    /// the body.
     /// One attempt: builds the request afresh and reads the whole answer.
     async fn send_once(
         &self,
@@ -707,8 +774,6 @@ impl Client {
             .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))
     }
 
-    /// Builds one attempt: the URL, the headers (the cookie only to the API's own origin) and
-    /// the body.
     fn build(
         &self,
         method: &Method,

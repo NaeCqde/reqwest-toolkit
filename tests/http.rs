@@ -1058,6 +1058,67 @@ async fn a_streamed_answer_arrives_in_pieces() {
 
 #[cfg(feature = "stream")]
 #[tokio::test]
+async fn a_streamed_answer_waits_out_a_429() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429).header("Retry-After", "2"));
+    server.reply(Reply::new(200).body("second try"));
+
+    let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
+    client.retry_mut().rate_limit_tries = 3;
+    let mut answer = client
+        .get("/transfer")
+        .send_stream()
+        .await
+        .expect("the second try succeeds");
+
+    assert_eq!(answer.status(), 200);
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.expect("a chunk") {
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"second try");
+    assert_eq!(
+        server.hits().len(),
+        2,
+        "the 429 was waited out and sent again"
+    );
+    assert_eq!(
+        clock.sleeps(),
+        vec![Duration::from_secs(2)],
+        "Retry-After 2 s and no margin"
+    );
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_answer_retries_a_5xx() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(503));
+    server.reply(Reply::new(200).body("second try"));
+
+    let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().max_attempts = 3;
+    client.retry_mut().base_delay = Duration::from_millis(500);
+    let mut answer = client
+        .get("/transfer")
+        .send_stream()
+        .await
+        .expect("the second try succeeds");
+
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.expect("a chunk") {
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"second try");
+    assert_eq!(server.hits().len(), 2);
+    assert_eq!(clock.sleeps(), vec![Duration::from_millis(500)]);
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
 async fn a_streamed_answer_that_is_not_a_2xx_is_an_error() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));
