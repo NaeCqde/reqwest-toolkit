@@ -77,32 +77,60 @@ let client = Client::builder()
 
 ## どの URL で待つか
 
-待ちは**クライアント全体**にかかります(`base_url` の下だけではない。絶対 URL で送ったものも同じ)。
-URL で絞りたいときは `Scope` を渡します。パターンは [URLPattern](https://urlpattern.spec.whatwg.org/) の書式で、**先に当たったルールが決め**、どれも当たらない URL は対象外(待たない)です。
+待ちは**パターンごと**に決めます(`Rules`)。URL は、**もっとも詳しく書かれたパターン**の設定で送られます(Cloudflare のルートと同じ考え方で、書いた順は関係ありません)。どのパターンにも当たらない URL は、待たずに送られます。
 
 ```rust
 use std::time::Duration;
-use reqwest_toolkit::{RequestInterval, Scope};
+use reqwest_toolkit::{RequestInterval, RetryPolicy, Rules, Waits};
 
-# fn build(server: &str) -> Result<(), reqwest_toolkit::PatternError> {
-let mut client = reqwest_toolkit::Client::builder()
+# fn build() -> Result<(), reqwest_toolkit::PatternError> {
+let rules = Rules::nothing()
+    // API は 1 秒間隔。5xx は 0.5 秒から倍々で 30 秒まで、3 回まで
+    .rule(
+        "https://api.vrchat.cloud/*",
+        Waits::waited(
+            RequestInterval::new(Duration::from_secs(1)),
+            RetryPolicy {
+                max_attempts: 3,
+                base_delay: Duration::from_millis(500),
+                max_delay: Duration::from_secs(30),
+                multiplier: 2.0,
+                jitter: true,
+                ..RetryPolicy::new()
+            },
+        ),
+    )?
+    // ポーリングする 1 本だけは、待たずにすぐ送る(より詳しいのでこちらが勝つ)
+    .rule("https://api.vrchat.cloud/api/1/status", Waits::none())?
+    // ファイル置き場は間隔なし、失敗したら 2 秒あけて 5 回まで
+    .rule(
+        "https://files.vrchat.cloud/*",
+        Waits::waited(
+            RequestInterval::new(Duration::from_millis(0)),
+            RetryPolicy {
+                max_attempts: 5,
+                base_delay: Duration::from_secs(2),
+                max_delay: Duration::from_secs(2),
+                ..RetryPolicy::new()
+            },
+        ),
+    )?
+    // それ以外の URL(別の API へ投げるものなど)は待たない
+    .fallback(Waits::none());
+
+let client = reqwest_toolkit::Client::builder()
     .base_url("https://api.vrchat.cloud")
-    .interval(RequestInterval::new(Duration::from_secs(1)))
-    // API だけ待ち、S3 への上げ下げと `status` は待たない
-    .scope(
-        Scope::nothing()
-            .exclude("https://api.vrchat.cloud/api/1/status")?
-            .include("https://api.vrchat.cloud/*")?,
-    )
+    .rules(rules)
     .build()?;
 # Ok(())
 # }
 ```
 
-- `"*"` は**どの位置に書いても最後**に回ります(全部に当たるので、例外より後ろで受ける)
-- `"https://api.vrchat.cloud/*"` はそのホストだけ、`"https://*.vrchat.cloud/*"` はサブドメイン、`"/api/*"` のような書き方は不可(スキームか `base_url` が要る)
-- 対象外のリクエストは**間隔の記録にも残りません**(自由な URL を 1 回送っても、待つ側の間隔を押し広げない)
-- 403/429 も対象外ならその場でエラー、5xx の再送も待たずに行います
+- **詳しさ**は「パターンのうち、`*` でない文字の数」。`https://a.test/api/1/status`(27)> `https://a.test/api/*`(19)> `https://a.test/*`(15)> `"*"`(0)。同じ詳しさなら先に書いた方が勝ちます
+- `"*"` は必ずいちばん詳しくないので、どこに書いても最後の受け皿になります(`fallback(..)` で置き換え・追加)
+- 429 は `Retry-After` を読み、`retry_after_margin`(既定 0 秒)を足した時間だけ待ちます。余裕を持たせたいときだけ `RetryPolicy { retry_after_margin: Duration::from_secs(5), .. }` と書きます
+- どのパターンにも当たらない URL は、間隔の記録にも残りません(自由な URL を 1 回送っても、待つ側の間隔を押し広げない)
+- どこにも当たらない URL でも、5xx の再送は既定の方針(待ち時間 0、3 回)で行います
 
 ## 転送まわり
 

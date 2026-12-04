@@ -53,7 +53,7 @@ impl RetryPolicy {
     /// The same policy with every wait taken out: a request goes out as soon as it is
     /// made, a 5xx is sent again at once, and a 429 is an error at once.
     ///
-    /// The client uses this for the URLs its [`crate::Scope`] leaves out.
+    /// The client uses this for the URLs no [`crate::Rules`] rule names.
     #[must_use]
     pub fn without_waits(&self) -> Self {
         Self {

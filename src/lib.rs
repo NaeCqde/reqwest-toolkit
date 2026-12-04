@@ -51,17 +51,17 @@ mod clock;
 mod error;
 mod interval;
 mod retry;
-mod scope;
+mod rules;
 
 pub use client::{
     default_user_agent, Client, ClientBuilder, Notifier, Request, Response, Unauthorized,
     UnauthorizedHook, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
 };
 pub use clock::{Clock, SystemClock};
-pub use error::{ApiError, Error};
+pub use error::{ApiError, Error, PatternError};
 pub use interval::RequestInterval;
 pub use retry::RetryPolicy;
-pub use scope::{PatternError, Scope};
+pub use rules::{Rules, Waits};
 
 /// The header map of an answer (re-exported from `http`).
 pub use http::{HeaderMap, StatusCode};
