@@ -38,9 +38,9 @@ pub enum Error {
     /// The API answered (429 and 401 retried as far as it could) with a status the client does not accept.
     Api(ApiError),
     /// The API answered 401 and the client did not log in again itself: the
-    /// [`Unauthorized`](crate::Unauthorized) policy left it to the caller, no hook applies to
-    /// this host, the request carried no cookie, or the 401 came from inside the hook. Log in
-    /// and send the request again.
+    /// [`Unauthorized`](crate::Unauthorized) policy left it to the caller, the hook's patterns
+    /// do not cover the URL, the request carried no cookie, or the 401 came from inside the
+    /// hook. Log in and send the request again.
     Unauthorized(ApiError),
     /// The request did not reach an answer: no connection, a broken one, or a timeout.
     Transport(String),
@@ -48,6 +48,9 @@ pub enum Error {
     Url(String),
     /// A body could not be made (JSON serialization) or read (JSON parsing of the answer).
     Body(String),
+    /// A pattern given to [`on_unauthorized_for`](crate::Client::on_unauthorized_for) names
+    /// nothing (it is empty or only spaces), so the hook it was for would never run.
+    Pattern(String),
 }
 
 impl Error {
@@ -92,6 +95,10 @@ impl fmt::Display for Error {
             Self::Transport(message) => f.write_str(message),
             Self::Url(message) => f.write_str(message),
             Self::Body(message) => f.write_str(message),
+            Self::Pattern(pattern) => write!(
+                f,
+                "the unauthorized pattern {pattern:?} names no URL: write \"*\" for every URL"
+            ),
         }
     }
 }
