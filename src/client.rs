@@ -4,6 +4,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::{ApiError, Error};
 use crate::interval::RequestInterval;
 use crate::retry::{describe_wait, RetryPolicy};
+use crate::scope::Scope;
 use http::{HeaderMap, Method};
 use serde::Serialize;
 use std::future::Future;
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
+use url::Url;
 
 tokio::task_local! {
     /// Set while an [`UnauthorizedHook`] runs in this task: a request the hook itself makes
@@ -161,6 +163,7 @@ pub struct Client {
     headers: Vec<(String, String)>,
     retry: RetryPolicy,
     interval: RequestInterval,
+    scope: Scope,
     last_request: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
     unauthorized: Unauthorized,
@@ -252,6 +255,17 @@ impl Client {
     /// Changes the interval; the next request uses the new one.
     pub fn interval_mut(&mut self) -> &mut RequestInterval {
         &mut self.interval
+    }
+
+    /// The URLs whose requests this client waits for.
+    #[must_use]
+    pub fn scope(&self) -> &Scope {
+        &self.scope
+    }
+
+    /// Changes which URLs this client waits for; the next request uses the new scope.
+    pub fn set_scope(&mut self, scope: Scope) {
+        self.scope = scope;
     }
 
     /// The clock waits go through (the real one unless a test replaced it).
@@ -395,8 +409,12 @@ impl Client {
     }
 
     /// Waits out the interval of this client, then records the request: called right
-    /// before every attempt goes out.
-    async fn wait_for_interval(&self) {
+    /// before every attempt goes out. A URL out of the client's scope is neither waited
+    /// for nor recorded, so it does not delay the requests that are in scope.
+    async fn wait_for_interval(&self, url: &str) {
+        if !self.waits_for(url) {
+            return;
+        }
         let min = self.interval.min_interval;
         let wait = {
             let last = *self.last_request.lock().unwrap_or_else(|e| e.into_inner());
@@ -419,6 +437,15 @@ impl Client {
         (self.notifier)(message);
     }
 
+    /// Whether this client waits for `url` (its scope says so, or the URL cannot be read
+    /// and the client is careful).
+    fn waits_for(&self, url: &str) -> bool {
+        match Url::parse(url) {
+            Ok(url) => self.scope.applies(&url),
+            Err(_) => true,
+        }
+    }
+
     /// Sends the request, waiting and sending it again as the policy says.
     async fn execute(
         &self,
@@ -429,13 +456,21 @@ impl Client {
         timeout: Option<Duration>,
     ) -> Result<Response, Error> {
         let policy = self.retry.clone();
+        // A URL out of scope is sent without waiting: the interval, the backoff and the 429
+        // wait are all the policy's, so a policy with no durations is the whole of it.
+        let waited_for = self.waits_for(url);
+        let policy = if waited_for {
+            policy
+        } else {
+            policy.without_waits()
+        };
         let max_attempts = policy.max_attempts.max(1);
         // Attempts spent on 5xx and communication errors, and waits spent on 429, are counted apart.
         let mut retries = 0u32;
         let mut waited_429 = 0u32;
         let mut relogged = false;
         loop {
-            self.wait_for_interval().await;
+            self.wait_for_interval(url).await;
             // Read before the attempt goes out: if another request logs in while this one is
             // on the wire, the value it sees next time has moved and it does not log in again.
             // The generation is read before the cookie, so a login that finishes in between
@@ -623,6 +658,7 @@ pub struct ClientBuilder {
     headers: Vec<(String, String)>,
     retry: RetryPolicy,
     interval: RequestInterval,
+    scope: Scope,
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
     clock: Arc<dyn Clock>,
@@ -640,6 +676,7 @@ impl Default for ClientBuilder {
             headers: Vec::new(),
             retry: RetryPolicy::default(),
             interval: RequestInterval::default(),
+            scope: Scope::everything(),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             read_timeout: Some(DEFAULT_READ_TIMEOUT),
             clock: Arc::new(SystemClock),
@@ -691,6 +728,13 @@ impl ClientBuilder {
     #[must_use]
     pub fn interval(mut self, interval: RequestInterval) -> Self {
         self.interval = interval;
+        self
+    }
+
+    /// The URLs whose requests the client waits for (default: all of them).
+    #[must_use]
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
         self
     }
 
@@ -811,6 +855,7 @@ impl ClientBuilder {
             headers: self.headers,
             retry: self.retry,
             interval: self.interval,
+            scope: self.scope,
             last_request: Mutex::new(None),
             clock: self.clock,
             unauthorized: self.unauthorized,

@@ -49,6 +49,24 @@ pub struct RetryPolicy {
     pub retry_after_max: Duration,
 }
 
+impl RetryPolicy {
+    /// The same policy with every wait taken out: a request goes out as soon as it is
+    /// made, a 5xx is sent again at once, and a 429 is an error at once.
+    ///
+    /// The client uses this for the URLs its [`crate::Scope`] leaves out.
+    #[must_use]
+    pub fn without_waits(&self) -> Self {
+        Self {
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            jitter: false,
+            rate_limit_wait: Duration::ZERO,
+            retry_after_margin: Duration::ZERO,
+            ..self.clone()
+        }
+    }
+}
+
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {

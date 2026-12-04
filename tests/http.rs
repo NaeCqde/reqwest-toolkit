@@ -4,7 +4,7 @@
 //! Every test here talks to a `TcpListener` of its own on `127.0.0.1`; nothing goes out to
 //! the network.
 
-use reqwest_toolkit::{Client, Clock, Error, RequestInterval, RetryPolicy, Unauthorized};
+use reqwest_toolkit::{Client, Clock, Error, RequestInterval, RetryPolicy, Scope, Unauthorized};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -961,4 +961,62 @@ async fn a_hook_set_on_the_builder_runs_for_its_host() {
 
     assert_eq!(answer.status, 200);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_interval_skips_a_url_out_of_scope() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.interval_mut().min_interval = Duration::from_millis(200);
+    // Everything is waited for except this one path, which is free.
+    client.set_scope(
+        Scope::nothing()
+            .exclude(&format!("{}/skip*", server.base_url()))
+            .expect("a pattern")
+            .include("*")
+            .expect("a star"),
+    );
+
+    client.get("/x").send().await.expect("a 200");
+    client.get("/skip").send().await.expect("a 200");
+    client.get("/x").send().await.expect("a 200");
+
+    let hits = server.hits();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(
+        hits[0].at,
+        Duration::ZERO,
+        "the first request does not wait"
+    );
+    assert_eq!(
+        hits[1].at,
+        Duration::ZERO,
+        "an out-of-scope request does not wait"
+    );
+    assert_eq!(
+        hits[2].at,
+        Duration::from_millis(200),
+        "and it does not count as the previous request either"
+    );
+}
+
+#[tokio::test]
+async fn a_429_out_of_scope_is_an_error_at_once() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429).header("Retry-After", "3"));
+    server.reply(Reply::new(200));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
+    client.set_scope(Scope::nothing());
+
+    let error = client.get("/x").send().await.unwrap_err();
+
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(server.hits().len(), 1, "no second try out of scope");
+    assert!(
+        clock.sleeps().is_empty(),
+        "nothing is waited for out of scope"
+    );
 }
