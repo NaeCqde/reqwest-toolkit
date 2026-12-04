@@ -188,27 +188,6 @@ impl Rules {
         &mut self.rules[last].waits
     }
 
-    /// The interval of the `"*"` rule, when there is one.
-    #[must_use]
-    pub fn interval_of_fallback(&self) -> Option<RequestInterval> {
-        self.waits_for_fallback().map(|waits| waits.interval)
-    }
-
-    /// The retry policy of the `"*"` rule, when there is one.
-    #[must_use]
-    pub fn retry_of_fallback(&self) -> Option<RetryPolicy> {
-        self.waits_for_fallback().map(|waits| waits.retry.clone())
-    }
-
-    /// The waits of the `"*"` rule, when there is one.
-    #[must_use]
-    pub fn waits_for_fallback(&self) -> Option<&Waits> {
-        self.rules
-            .iter()
-            .find(|rule| matches!(rule.pattern, Pattern::Any))
-            .map(|rule| &rule.waits)
-    }
-
     /// The waits of `url`: those of the most specific rule it matches, if any.
     ///
     /// Specificity is how much of the pattern is literal text, so `https://a.test/b/*` beats

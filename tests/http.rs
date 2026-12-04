@@ -243,9 +243,9 @@ async fn a_429_waits_what_retry_after_says_plus_the_margin() {
     server.reply(Reply::new(200).body(r#"{"ok":true}"#));
 
     let mut client = client(&server, Arc::clone(&clock));
-    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
-    client.retry_mut().retry_after_margin = Duration::from_secs(5);
-    client.retry_mut().rate_limit_tries = 5;
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(3600);
+    client.rules_mut().fallback_mut().retry.retry_after_margin = Duration::from_secs(5);
+    client.rules_mut().fallback_mut().retry.rate_limit_tries = 5;
     let response = client
         .get("/users/me")
         .send()
@@ -273,8 +273,8 @@ async fn a_429_without_retry_after_waits_the_configured_time() {
     server.reply(Reply::new(200));
 
     let mut client = client(&server, Arc::clone(&clock));
-    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
-    client.retry_mut().rate_limit_tries = 5;
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(3600);
+    client.rules_mut().fallback_mut().retry.rate_limit_tries = 5;
     client
         .get("/x")
         .send()
@@ -290,8 +290,8 @@ async fn a_429_is_given_up_after_rate_limit_tries() {
     let server = Server::start(Arc::clone(&clock));
     server.reply(Reply::new(429));
     let mut client = client(&server, Arc::clone(&clock));
-    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
-    client.retry_mut().rate_limit_tries = 2;
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(3600);
+    client.rules_mut().fallback_mut().retry.rate_limit_tries = 2;
 
     let error = client.get("/x").send().await.unwrap_err();
 
@@ -309,7 +309,7 @@ async fn a_zero_rate_limit_wait_makes_a_429_an_error_at_once() {
     let server = Server::start(Arc::clone(&clock));
     server.reply(Reply::new(429));
     let mut client = client(&server, Arc::clone(&clock));
-    client.retry_mut().rate_limit_wait = Duration::ZERO;
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::ZERO;
 
     let error = client.get("/x").send().await.unwrap_err();
 
@@ -326,7 +326,7 @@ async fn a_500_is_retried_with_an_exponential_backoff() {
     server.reply(Reply::new(500));
     server.reply(Reply::new(200));
     let mut client = client(&server, Arc::clone(&clock));
-    let policy = client.retry_mut();
+    let policy = &mut client.rules_mut().fallback_mut().retry;
     policy.base_delay = Duration::from_millis(100);
     policy.multiplier = 2.0;
     policy.jitter = false;
@@ -352,7 +352,7 @@ async fn the_backoff_stops_at_max_delay_and_then_gives_up() {
     let server = Server::start(Arc::clone(&clock));
     server.reply(Reply::new(500));
     let mut client = client(&server, Arc::clone(&clock));
-    let policy = client.retry_mut();
+    let policy = &mut client.rules_mut().fallback_mut().retry;
     policy.base_delay = Duration::from_millis(100);
     policy.multiplier = 10.0;
     policy.jitter = false;
@@ -375,7 +375,7 @@ async fn the_interval_spaces_the_requests_of_one_client() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));
     let mut client = client(&server, Arc::clone(&clock));
-    client.interval_mut().min_interval = Duration::from_millis(200);
+    client.rules_mut().fallback_mut().interval.min_interval = Duration::from_millis(200);
 
     for _ in 0..3 {
         client.get("/x").send().await.expect("a 200");
@@ -403,7 +403,7 @@ async fn another_client_does_not_wait_for_this_one() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));
     let mut first = client(&server, Arc::clone(&clock));
-    first.interval_mut().min_interval = Duration::from_millis(200);
+    first.rules_mut().fallback_mut().interval.min_interval = Duration::from_millis(200);
     let second = client(&server, Arc::clone(&clock));
 
     first.get("/one").send().await.expect("a 200");
@@ -445,7 +445,7 @@ async fn a_rewritten_policy_changes_the_wait() {
     server.reply(Reply::new(200));
 
     let mut patient = client(&server, Arc::clone(&clock));
-    patient.retry_mut().rate_limit_wait = Duration::from_secs(3600);
+    patient.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(3600);
     patient
         .get("/x")
         .send()
@@ -458,7 +458,7 @@ async fn a_rewritten_policy_changes_the_wait() {
     server_short.reply(Reply::new(429));
     server_short.reply(Reply::new(200));
     let mut quick = client(&server_short, Arc::clone(&clock_short));
-    quick.retry_mut().rate_limit_wait = Duration::from_millis(50);
+    quick.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_millis(50);
     quick.get("/x").send().await.expect("a 200 after the wait");
     assert_eq!(clock_short.sleeps(), vec![Duration::from_millis(50)]);
 }
@@ -970,20 +970,14 @@ async fn an_interval_skips_a_url_no_rule_names() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));
     let mut client = client(&server, Arc::clone(&clock));
-    client.interval_mut().min_interval = Duration::from_millis(200);
-    // Everything is waited for except this one path, which is free.
+    // Everything is spaced 200 ms apart except this one path, which is free.
+    let mut everything = Waits::none();
+    everything.interval.min_interval = Duration::from_millis(200);
     client.set_rules(
         Rules::nothing()
-            // Everything is waited for except this one path, which is free.
             .rule(&format!("{}/skip*", server.base_url()), Waits::none())
             .expect("a pattern")
-            .fallback(
-                client
-                    .rules()
-                    .waits_for_fallback()
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+            .fallback(everything),
     );
 
     client.get("/x").send().await.expect("a 200");
@@ -1016,7 +1010,7 @@ async fn a_429_a_no_rule_waits_for_is_an_error_at_once() {
     server.reply(Reply::new(429).header("Retry-After", "3"));
     server.reply(Reply::new(200));
     let mut client = client(&server, Arc::clone(&clock));
-    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(3600);
     client.set_rules(Rules::nothing());
 
     let error = client.get("/x").send().await.unwrap_err();
@@ -1065,8 +1059,8 @@ async fn a_streamed_answer_waits_out_a_429() {
     server.reply(Reply::new(200).body("second try"));
 
     let mut client = client(&server, Arc::clone(&clock));
-    client.retry_mut().rate_limit_wait = Duration::from_secs(3600);
-    client.retry_mut().rate_limit_tries = 3;
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(3600);
+    client.rules_mut().fallback_mut().retry.rate_limit_tries = 3;
     let mut answer = client
         .get("/transfer")
         .send_stream()
@@ -1100,8 +1094,8 @@ async fn a_streamed_answer_retries_a_5xx() {
     server.reply(Reply::new(200).body("second try"));
 
     let mut client = client(&server, Arc::clone(&clock));
-    client.retry_mut().max_attempts = 3;
-    client.retry_mut().base_delay = Duration::from_millis(500);
+    client.rules_mut().fallback_mut().retry.max_attempts = 3;
+    client.rules_mut().fallback_mut().retry.base_delay = Duration::from_millis(500);
     let mut answer = client
         .get("/transfer")
         .send_stream()

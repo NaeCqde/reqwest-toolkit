@@ -2,9 +2,9 @@
 
 use crate::clock::{Clock, SystemClock};
 use crate::error::{ApiError, Error};
-use crate::interval::RequestInterval;
+
 use crate::retry::{describe_wait, RetryPolicy};
-use crate::rules::{Rules, Waits};
+use crate::rules::Rules;
 use http::{HeaderMap, Method};
 use serde::Serialize;
 use std::future::Future;
@@ -137,7 +137,7 @@ pub type Notifier = dyn Fn(&str) + Send + Sync + 'static;
 /// A client of one REST API.
 ///
 /// One client is one session: it holds the `Cookie` header, the headers every request
-/// carries, the retry policy, the request interval and the clock. Requests are made through the
+/// carries, the waits of every URL ([`Rules`]) and the clock. Requests are made through the
 /// builders of [`Client::get`] and friends, which end in `.send().await`.
 ///
 /// ```
@@ -150,7 +150,7 @@ pub type Notifier = dyn Fn(&str) + Send + Sync + 'static;
 ///     .user_agent("my-app/1.0")
 ///     .cookie("auth=...")
 ///     .build();
-/// client.retry_mut().rate_limit_wait = Duration::from_secs(60);
+/// client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(60);
 /// // client.get("/users/me").send().await?;
 /// # }
 /// ```
@@ -246,34 +246,6 @@ impl Client {
     /// The rules, to change one in place (the next request uses the change).
     pub fn rules_mut(&mut self) -> &mut Rules {
         &mut self.rules
-    }
-
-    /// The retry policy every URL gets: the one of the `"*"` rule (nobody waits, when there
-    /// is none).
-    #[must_use]
-    pub fn retry(&self) -> RetryPolicy {
-        self.rules.waits_for_fallback().map_or_else(
-            || RetryPolicy::new().without_waits(),
-            |waits| waits.retry.clone(),
-        )
-    }
-
-    /// Changes the retry policy every URL gets (the next request uses it).
-    pub fn retry_mut(&mut self) -> &mut RetryPolicy {
-        &mut self.rules.fallback_mut().retry
-    }
-
-    /// The interval every URL gets: the one of the `"*"` rule.
-    #[must_use]
-    pub fn interval(&self) -> RequestInterval {
-        self.rules
-            .waits_for_fallback()
-            .map_or_else(RequestInterval::default, |waits| waits.interval)
-    }
-
-    /// Changes the interval every URL gets (the next request uses it).
-    pub fn interval_mut(&mut self) -> &mut RequestInterval {
-        &mut self.rules.fallback_mut().interval
     }
 
     /// The clock waits go through (the real one unless a test replaced it).
@@ -891,22 +863,6 @@ impl ClientBuilder {
     #[must_use]
     pub fn rules(mut self, rules: Rules) -> Self {
         self.rules = rules;
-        self
-    }
-
-    /// The retry policy of every URL, in place of the `"*"` rule (default: none waits).
-    #[must_use]
-    pub fn retry(mut self, retry: RetryPolicy) -> Self {
-        let interval = self.rules.interval_of_fallback().unwrap_or_default();
-        self.rules = self.rules.fallback(Waits { retry, interval });
-        self
-    }
-
-    /// The interval between this client's requests, for every URL (default: none).
-    #[must_use]
-    pub fn interval(mut self, interval: RequestInterval) -> Self {
-        let retry = self.rules.retry_of_fallback().unwrap_or_default();
-        self.rules = self.rules.fallback(Waits { retry, interval });
         self
     }
 

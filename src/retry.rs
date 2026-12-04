@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How often and how long the client waits before it sends a request again.
 ///
-/// The policy belongs to the [`crate::Client`] that holds it: `client.retry()` reads it,
-/// `client.retry_mut()` changes it, and the change is used by the very next request.
+/// The policy belongs to the [`crate::Client`] that holds it: a rule in its `Rules` carries it,
+/// `client.rules_mut()` changes it, and the change is used by the very next request.
 ///
 /// **The default waits for nothing**: every duration is zero, so a request goes out as soon
 /// as it is made, a 5xx or a communication error is sent again at once, and a 429 is an
