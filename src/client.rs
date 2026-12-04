@@ -52,7 +52,7 @@ pub type UnauthorizedHook = dyn for<'a> Fn(&'a Client) -> Pin<Box<dyn Future<Out
 /// What the client does when the API answers 401.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Unauthorized {
-    /// Run the hook (if one is set and its domains match) and send the request once more.
+    /// Run the hook (if one is set and its patterns match) and send the request once more.
     /// When no hook applies, the 401 is [`Error::Unauthorized`] and the caller decides.
     #[default]
     Hook,
@@ -295,10 +295,15 @@ impl Client {
     ///
     /// The whole URL is matched, so the host and the path can both be named:
     /// `"https://api.example.test/*"` covers that API and leaves every other host alone,
-    /// `"https://api.example.test/1/*"` one part of it, and `"*vrchat.cloud*"` anything on
-    /// that domain, scheme and port aside. `"*"` is every URL, which is what
-    /// [`on_unauthorized`](Self::on_unauthorized) sets. A pattern that names nothing (empty,
-    /// or only spaces) is an error: the hook would never run.
+    /// and `"https://api.example.test/1/*"` one part of it. `"*"` is every URL, which is
+    /// what [`on_unauthorized`](Self::on_unauthorized) sets. A pattern that names nothing
+    /// (empty, or only spaces) is an error: the hook would never run.
+    ///
+    /// A pattern is text, not a host check: `*` also matches `.`, `/` and `?`, so
+    /// `"*vrchat.cloud*"` also matches `https://vrchat.cloud.evil.test/` and
+    /// `https://evil.test/?next=vrchat.cloud`. Anchor the scheme and the host, and use
+    /// `"https://*.vrchat.cloud/*"` (plus `"https://vrchat.cloud/*"` for the bare domain)
+    /// when the hook must only run for that domain.
     ///
     /// A 401 the patterns do not cover — or when no hook was set at all — is
     /// [`Error::Unauthorized`] and the hook is not run, so a hook that logs in to one API is
@@ -741,9 +746,11 @@ impl ClientBuilder {
 
     /// The hook for a 401, but only for the requests whose URL matches one of `patterns`: `*`
     /// stands for any run of characters and everything else matches itself, over the whole URL
-    /// — `"https://api.example.test/*"` for one API, `"*vrchat.cloud*"` for a domain, `"*"`
-    /// for every URL (see [`Client::on_unauthorized_for`]). A 401 the patterns do not cover,
-    /// or a 401 with no hook set, is [`Error::Unauthorized`] and the hook is not run.
+    /// — `"https://api.example.test/*"` for one API, `"https://*.example.test/*"` for its
+    /// subdomains, `"*"` for every URL (see [`Client::on_unauthorized_for`]). A `*` also
+    /// matches `.`, `/` and `?`, so anchor the scheme and the host when the hook must not run
+    /// for another host. A 401 the patterns do not cover, or a 401 with no hook set, is
+    /// [`Error::Unauthorized`] and the hook is not run.
     ///
     /// # Errors
     ///
@@ -1127,7 +1134,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[cfg(test)]
 mod pattern_tests {
     use super::*;
 
@@ -1219,6 +1225,30 @@ mod pattern_tests {
         let asked = "https://api.example.test/1/users?n=1";
         assert!(matches(asked, asked));
         assert!(!matches("https://api.example.test/1/user?", asked));
+    }
+
+    #[test]
+    fn an_unanchored_pattern_is_not_a_host_check() {
+        // `*` is a character wildcard, not a host boundary: it is also happy with the dots
+        // of another host and with the path or query. This is why the documentation anchors
+        // the scheme and the host for a hook that must only run for one domain.
+        assert!(matches(
+            "*vrchat.cloud*",
+            "https://vrchat.cloud.evil.test/1"
+        ));
+        assert!(matches(
+            "*vrchat.cloud*",
+            "https://evil.test/?next=vrchat.cloud"
+        ));
+        // Anchoring the scheme and the host keeps those other URLs out.
+        assert!(!matches(
+            "https://*.vrchat.cloud/*",
+            "https://vrchat.cloud.evil.test/1"
+        ));
+        assert!(!matches(
+            "https://vrchat.cloud/*",
+            "https://vrchat.cloud.evil.test/1"
+        ));
     }
 
     #[test]
