@@ -28,7 +28,7 @@ async fn main() -> Result<(), Error> {
 | 接続 / 読み取りのタイムアウト | 30 秒 / 60 秒 | `connect_timeout` / `read_timeout`(どちらも `None` で無効) |
 | 429(レート制限) | `Retry-After`(余裕 5 秒)を上限 1 日まで待ち、5 回まで | `RetryPolicy::{rate_limit_wait, rate_limit_tries, retry_after_margin, retry_after_max}` |
 | 5xx・通信の失敗 | 指数バックオフ + ゆらぎ、7 回まで | `RetryPolicy::{max_attempts, base_delay, max_delay, jitter}` |
-| 401(セッション切れ) | フックがあれば 1 度だけ実行 | `ClientBuilder::unauthorized`(呼び出し元に任せる)/ `on_unauthorized(_for)`(ホストを限定) |
+| 401(セッション切れ) | フックがあれば 1 度だけ実行 | `ClientBuilder::unauthorized`(呼び出し元に任せる)/ `on_unauthorized(_for)`(URL を限定) |
 | リクエストの間隔 | 無効 | `RequestInterval::every` / `ClientBuilder::interval` |
 | 待ち時間の計測 | 実時間 | `ClientBuilder::clock`(テスト用の時計に差し替えられる) |
 | 待ちの通知 | `eprintln!` | `ClientBuilder::notifier` |
@@ -48,10 +48,11 @@ use reqwest_toolkit::{Client, Unauthorized};
 // 1. クライアントがログインする: 401 でフックを 1 度だけ実行し、送り直す
 let client = Client::builder()
     .base_url("https://api.example.test")
-    .on_unauthorized_for([".example.test"], |client| Box::pin(async move {
+    .on_unauthorized_for(["https://api.example.test/*"], |client| Box::pin(async move {
         // ここでログインし、client.set_cookie(...) する
         Ok(())
     }))
+    .expect("a pattern")
     .build();
 
 // 2. 呼び出し元がログインする: フックは実行せず、401 は Error::Unauthorized で返る
@@ -61,14 +62,16 @@ let client = Client::builder()
     .build();
 ```
 
-- `Unauthorized::Hook`(既定): フックが設定されていて**そのホストが対象**なら、リクエスト 1 回につき 1 度だけ実行し、送り直します。当てはまるフックが無い 401 は `Error::Unauthorized` です
+- `Unauthorized::Hook`(既定): フックが設定されていて**その URL が対象**なら、リクエスト 1 回につき 1 度だけ実行し、送り直します。当てはまらない 401 は `Error::Unauthorized` です
 - `Unauthorized::Caller`: フックを設定していても実行せず、すべての 401 を `Error::Unauthorized` で返します。呼び出し元がログインして投げ直す使い方
-- **ホストの限定**: `on_unauthorized_for(["api.example.test", ".example.test"], hook)` のように書きます。書き方は次のとおりです
-  - `"api.example.test"` — そのホストだけ。IP(`"127.0.0.1"`、`"[::1]"`)や、ドットの無い名前(`"api"`、Docker の `"http://api:8080/"`、`"localhost"`)も同じ書き方
-  - `".example.test"` / `"*.example.test"` — ドメインとそのサブドメイン
+- **URL の限定**: `on_unauthorized_for(["https://api.example.test/*"], hook)` のように、**URL 全体**に当てるパターンを書きます(`Result` を返すので `?` か `expect` で受けます)
+  - `*` は「何文字でも」で、`/` も `?` も飲み込みます。それ以外はそのまま一致します
   - `"*"` — 全部(=`on_unauthorized`)
-  - `host:port` や `http://host/` の形でも書けます。ポートは見ず、大文字と小文字も区別しません
-- フックが無い場合、**対象外のホスト**が 401 を返した場合は、`Error::Unauthorized` で呼び出し元に返ります(クライアントはログインしません)
+  - `"https://api.example.test/*"` — そのホストの API だけ。`"https://api.example.test/1/*"` なら更に狭く、`"https://*.vrchat.cloud/*"` ならそのサブドメイン(`"https://vrchat.cloud/*"` はドメイン自身)。どれも `https` かつポート無しに固定なので、`http://` や別ポートも受けたいときは `"*vrchat.cloud*"` を使います(下の注意のとおり、別のホストにも当たります)
+  - パターンは URL の文字列で、ホストの検査ではありません。`*` は `.` も `/` も `?` も飲み込むので、`"*vrchat.cloud*"` は `https://vrchat.cloud.evil.test/` や `https://evil.test/?next=vrchat.cloud` にも当たります。**ホスト部分に `*` を使ったパターンも同じです**: `"https://*.vrchat.cloud/*"` は `https://evil.test/.vrchat.cloud/1` にも当たります(`*` が `/` を越えてパスまで飲み込むため)。ホストを限定したいときは、`*` をホストに入れず、`"https://api.vrchat.cloud/*"` のようにスキームとホストを字面で固定したパターンをホストごとに列挙してください
+  - 空文字や空白だけのパターンは `Error::Pattern` になります(何も指さないフックは書いた人の意図ではないため)
+  - URL は送るそのままの文字列と比べます(ホストの大文字と小文字は区別しません、というのは URL の書き方の話で、パターンは字面どおり)
+- フックが無い場合、**対象外の URL** が 401 を返した場合は、`Error::Unauthorized` で呼び出し元に返ります(クライアントはログインしません)
 - 401 が同時に何本も来ても、**ログインは 1 回**です(下の「何をするか」の記述と同じ)。フック自身が出すリクエストの 401 は `Error::Unauthorized` になり、フックには戻りません
 
 ## 使っている側
@@ -78,7 +81,7 @@ let client = Client::builder()
 ## ビルド
 
 ```sh
-cargo test            # 単体 12 件 + 統合 17 件 + doc 2 件
+cargo test            # 単体 21 件 + 統合 25 件 + doc 2 件
 cargo clippy --all-targets -- -D warnings
 ```
 
