@@ -9,15 +9,7 @@ publish = false
 [dependencies]
 http = "1"
 regex = "1.13.2"
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls",
-  "http2",
-  "charset",
-  "gzip",
-  "brotli",
-  "deflate",
-  "zstd",
-] }
+reqwest = { version = "0.12", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
@@ -26,6 +18,45 @@ urlpattern = "0.6.0"
 
 [dev-dependencies]
 serde_json = "1.0.154"
+
+# What this crate needs to talk to a real API: HTTPS with the system's root store (and the
+# webpki list as a fallback), HTTP/2, and decompression. Everything else reqwest offers is
+# forwarded one for one below, so a caller can add what its API needs (`stream`,
+# `multipart`, `cookies`, …) without depending on reqwest directly.
+[features]
+default = [
+  "http2",
+  "charset",
+  "gzip",
+  "brotli",
+  "deflate",
+  "zstd",
+  "rustls-tls",
+  "rustls-tls-native-roots",
+]
+blocking = ["reqwest/blocking"]
+brotli = ["reqwest/brotli"]
+charset = ["reqwest/charset"]
+cookies = ["reqwest/cookies"]
+deflate = ["reqwest/deflate"]
+gzip = ["reqwest/gzip"]
+hickory-dns = ["reqwest/hickory-dns"]
+http2 = ["reqwest/http2"]
+json = ["reqwest/json"]
+multipart = ["reqwest/multipart"]
+native-tls = ["reqwest/native-tls"]
+native-tls-alpn = ["reqwest/native-tls-alpn"]
+native-tls-vendored = ["reqwest/native-tls-vendored"]
+rustls-tls = ["reqwest/rustls-tls"]
+rustls-tls-manual-roots = ["reqwest/rustls-tls-manual-roots"]
+rustls-tls-native-roots = ["reqwest/rustls-tls-native-roots"]
+rustls-tls-webpki-roots = ["reqwest/rustls-tls-webpki-roots"]
+socks = ["reqwest/socks"]
+stream = ["reqwest/stream"]
+system-proxy = ["reqwest/system-proxy"]
+zstd = ["reqwest/zstd"]
+# `http3` is left out: reqwest only compiles it with `RUSTFLAGS=--cfg reqwest_unstable`, which
+# a library cannot ask for.
 
 [profile.release]
 lto = true
