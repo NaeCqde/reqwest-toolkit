@@ -29,7 +29,7 @@ async fn main() -> Result<(), Error> {
 | 429(レート制限) | 待たない(その場で `Error::Api(429)`)。`rate_limit_wait` を入れると `Retry-After`(余裕 `retry_after_margin`、上限 `retry_after_max`)または `rate_limit_wait` を待ち、`rate_limit_tries` 回まで | `RetryPolicy::{rate_limit_wait, rate_limit_tries, retry_after_margin, retry_after_max}` |
 | 5xx・通信の失敗 | 間隔ゼロで 3 回まで(待たずに送り直す)。`base_delay` を入れるとそこから指数バックオフ | `RetryPolicy::{max_attempts, base_delay, max_delay, jitter}` |
 | 401(セッション切れ) | フックがあれば 1 度だけ実行 | `ClientBuilder::unauthorized`(呼び出し元に任せる)/ `on_unauthorized_for`(URL のパターンを限定) |
-| リクエストの間隔 | 無効 | `RequestInterval::every` / `ClientBuilder::interval` |
+| リクエストの間隔 | 無効 | `Waits` の `interval`(`RequestInterval::new`)。`ClientBuilder::rules` / `Client::rules_mut` で規則ごとに決めます |
 | 待ち時間の計測 | 実時間 | `ClientBuilder::clock`(テスト用の時計に差し替えられる) |
 | 待ちの通知 | `eprintln!` | `ClientBuilder::notifier` |
 
@@ -139,7 +139,10 @@ let client = reqwest_toolkit::Client::builder()
 - **HTTPS(必須)** — `rustls-tls`(webpki の組み込みルート)+ `rustls-tls-native-roots`(OS のシステム証明書)。この 2 つがこのクレートの最低要件です
 - **HTTP/2** — `http2`
 - **応答の圧縮** — `gzip` / `brotli` / `deflate` / `zstd`(要求に `Accept-Encoding` を付け、受け取った本文は復号される)
-- **文字コード** — `charset`
+- **プロキシ** — `system-proxy`(環境変数 `HTTP(S)_PROXY` / `ALL_PROXY` / `NO_PROXY` を読む)
+- **macOS のシステム設定** — `macos-system-configuration`(「システム設定」アプリのプロキシと証明書を読む。macOS 以外では何もしない)
+
+`charset` は既定に入れていません。本文は `body()`(バイト列)で受け、テキスト化は自前(`String::from_utf8_lossy`)なので、reqwest の `text()` を通る経路がないためです(`Response::inner()` を `text()` するなら付けてください)。
 
 reqwest の残りの機能は、名前をそのまま使って選べます(`default-features = false` にして必要なものだけでも可)。
 
@@ -152,7 +155,11 @@ reqwest の残りの機能は、名前をそのまま使って選べます(`defa
 | `socks` | SOCKS プロキシ |
 | `system-proxy` | 環境変数と OS のプロキシ設定を読む |
 | `hickory-dns` | 非同期 DNS |
-| `native-tls` / `native-tls-alpn` / `native-tls-vendored` | TLS を OS の実装に任せる(OpenSSL / SChannel) |
+| `native-tls` / `native-tls-alpn` / `native-tls-vendored` / `default-tls` | TLS を OS の実装に任せる(OpenSSL / SChannel) |
+| `macos-system-configuration` | macOS のシステム設定(プロキシ・証明書)を読む |
+| `charset` | `Response::text()` が `Content-Type` の文字コードを見る(このクレートは使わない) |
+| `trust-dns` | `hickory-dns` の旧名 |
+| `rustls-tls-*-no-provider` | 暗号実装を自分で選ぶ rustls |
 | `rustls-tls-webpki-roots` / `rustls-tls-manual-roots` / `rustls-tls-native-roots` | rustls のルート証明書の選び方(単独で使う場合) |
 | `blocking` | 同期版の `reqwest::blocking`(このクレートは async 専用) |
 
