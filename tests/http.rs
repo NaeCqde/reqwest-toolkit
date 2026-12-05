@@ -1319,6 +1319,32 @@ async fn a_once_request_is_not_sent_again_after_a_401() {
 
 #[cfg(feature = "stream")]
 #[tokio::test]
+async fn a_once_request_streaming_the_answer_is_sent_once_too() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(500).body("not now"));
+    server.reply(Reply::new(200).body("second try"));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.rules_mut().fallback_mut().retry.max_attempts = 3;
+    client.rules_mut().fallback_mut().retry.base_delay = Duration::from_millis(500);
+
+    let error = client
+        .get("/transfer")
+        .once()
+        .send_stream()
+        .await
+        .expect_err("the one answer is a 500");
+
+    assert_eq!(error.status(), Some(500));
+    assert_eq!(server.hits().len(), 1, "a once request is not sent again");
+    assert!(
+        clock.sleeps().is_empty(),
+        "and it does not wait before giving up"
+    );
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
 async fn a_streamed_body_is_sent_once_even_when_the_server_answers_500() {
     let clock = FakeClock::new();
     let server = Server::start(Arc::clone(&clock));

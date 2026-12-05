@@ -583,7 +583,8 @@ impl Client {
     /// them, so it is not retried either — a body that breaks off is `Error::Transport`.
     ///
     /// A request whose own body is a stream (feature `stream`) is sent once here too: the
-    /// body cannot be made again (see [`Client::execute`]).
+    /// body cannot be made again (see [`Client::execute`]). A request marked
+    /// [`Request::once`] is sent once as well, whatever its body is.
     ///
     /// # Errors
     ///
@@ -597,12 +598,13 @@ impl Client {
         headers: &[(String, String)],
         payload: Option<Payload>,
         timeout: Option<Duration>,
+        once: bool,
     ) -> Result<StreamResponse, Error> {
         let policy = match self.rules.waits_for(url) {
             Some(waits) => waits.retry.clone(),
             None => RetryPolicy::new().without_waits(),
         };
-        let one_shot = payload.as_ref().is_some_and(Payload::is_one_shot);
+        let one_shot = once || payload.as_ref().is_some_and(Payload::is_one_shot);
         let max_attempts = if one_shot {
             1
         } else {
@@ -1217,10 +1219,9 @@ impl<'a> Request<'a> {
         self
     }
 
-    /// Overrides the connect and body timeouts of this request (not a whole-request limit;
-    /// a large body that keeps moving is not cut off).
     /// Sends this request at most once: no 5xx backoff, no 429 wait and no 401 retry, whatever
-    /// the rules of its URL say.
+    /// the rules of its URL say. This holds for [`send`](Self::send) and, with the `stream`
+    /// feature, for [`send_stream`](Self::send_stream) too.
     ///
     /// For a URL that is handed out for one upload only (a presigned storage URL, say): sending
     /// the same bytes twice there is not a retry but a second upload, and the answer of the
@@ -1232,6 +1233,8 @@ impl<'a> Request<'a> {
         self
     }
 
+    /// Overrides the connect and body timeouts of this request (not a whole-request limit;
+    /// a large body that keeps moving is not cut off).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -1278,7 +1281,14 @@ impl<'a> Request<'a> {
         let payload = self.payload()?;
         let url = build_url(self.client.url(&self.path)?, &self.query);
         self.client
-            .execute_stream(self.method, &url, &self.headers, payload, self.timeout)
+            .execute_stream(
+                self.method,
+                &url,
+                &self.headers,
+                payload,
+                self.timeout,
+                self.once,
+            )
             .await
     }
 
