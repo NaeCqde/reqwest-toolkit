@@ -430,6 +430,7 @@ impl Client {
         headers: &[(String, String)],
         payload: Option<Payload>,
         timeout: Option<Duration>,
+        once: bool,
     ) -> Result<Response, Error> {
         // A URL no rule names is sent without waiting: the interval, the backoff and the 429
         // wait are all in the policy, so a policy with no durations is the whole of it.
@@ -440,7 +441,7 @@ impl Client {
         // A streamed body leaves memory as it is sent, so there is no second copy to send:
         // such a request is one attempt whatever the policy says. The 5xx and the transport
         // branches follow `max_attempts`, the 429 and the 401 branches check `one_shot`.
-        let one_shot = payload.as_ref().is_some_and(Payload::is_one_shot);
+        let one_shot = once || payload.as_ref().is_some_and(Payload::is_one_shot);
         let max_attempts = if one_shot {
             1
         } else {
@@ -1108,6 +1109,8 @@ pub struct Request<'a> {
     headers: Vec<(String, String)>,
     body: Option<Body>,
     timeout: Option<Duration>,
+    /// Set by [`Request::once`]: the request is sent once, whatever the rules say.
+    once: bool,
 }
 
 impl<'a> Request<'a> {
@@ -1119,6 +1122,7 @@ impl<'a> Request<'a> {
             query: Vec::new(),
             headers: Vec::new(),
             body: None,
+            once: false,
             timeout: None,
         }
     }
@@ -1215,6 +1219,19 @@ impl<'a> Request<'a> {
 
     /// Overrides the connect and body timeouts of this request (not a whole-request limit;
     /// a large body that keeps moving is not cut off).
+    /// Sends this request at most once: no 5xx backoff, no 429 wait and no 401 retry, whatever
+    /// the rules of its URL say.
+    ///
+    /// For a URL that is handed out for one upload only (a presigned storage URL, say): sending
+    /// the same bytes twice there is not a retry but a second upload, and the answer of the
+    /// first one is gone. The interval of the URL still applies before the send.
+    ///
+    /// [`Request::send`] documents what a request that is not `once` does.
+    pub fn once(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -1238,7 +1255,14 @@ impl<'a> Request<'a> {
         let payload = self.payload()?;
         let url = build_url(self.client.url(&self.path)?, &self.query);
         self.client
-            .execute(self.method, &url, &self.headers, payload, self.timeout)
+            .execute(
+                self.method,
+                &url,
+                &self.headers,
+                payload,
+                self.timeout,
+                self.once,
+            )
             .await
     }
 

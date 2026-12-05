@@ -1236,6 +1236,87 @@ async fn a_streamed_body_arrives_complete_and_in_order() {
     );
 }
 
+#[tokio::test]
+async fn a_once_request_is_sent_once_even_when_the_server_answers_500() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(500).body("not now"));
+    server.reply(Reply::new(200));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.rules_mut().fallback_mut().retry.max_attempts = 3;
+    client.rules_mut().fallback_mut().retry.base_delay = Duration::from_millis(500);
+
+    let error = client
+        .put("/storage/presigned")
+        .body(b"payload".to_vec())
+        .once()
+        .send()
+        .await
+        .expect_err("the one answer is a 500");
+
+    assert_eq!(error.status(), Some(500));
+    assert_eq!(server.hits().len(), 1, "a once request is not sent again");
+    assert!(
+        clock.sleeps().is_empty(),
+        "and it does not wait before giving up"
+    );
+}
+
+#[tokio::test]
+async fn a_once_request_does_not_wait_out_a_429() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429).header("retry-after", "5"));
+    server.reply(Reply::new(200));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(5);
+
+    let error = client
+        .put("/storage/presigned")
+        .body(b"payload".to_vec())
+        .once()
+        .send()
+        .await
+        .expect_err("the one answer is a 429");
+
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(server.hits().len(), 1, "a once request is not sent again");
+    assert!(clock.sleeps().is_empty(), "and it ignores retry-after");
+}
+
+#[tokio::test]
+async fn a_once_request_is_not_sent_again_after_a_401() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401).body("\"Missing Credentials\""));
+    server.reply(Reply::new(200));
+    let mut client = client(&server, Arc::clone(&clock));
+    let called = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&called);
+    client
+        .on_unauthorized_for(["*"], move |_client: &Client| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        })
+        .expect("the pattern is a URL glob");
+
+    let error = client
+        .put("/storage/presigned")
+        .body(b"payload".to_vec())
+        .once()
+        .send()
+        .await
+        .expect_err("the one answer is a 401");
+
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(server.hits().len(), 1);
+    assert_eq!(
+        called.load(Ordering::SeqCst),
+        0,
+        "the hook is not run for a once request"
+    );
+}
+
 #[cfg(feature = "stream")]
 #[tokio::test]
 async fn a_streamed_body_is_sent_once_even_when_the_server_answers_500() {
