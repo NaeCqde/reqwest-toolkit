@@ -3,6 +3,8 @@
 use crate::clock::{Clock, SystemClock};
 use crate::error::{ApiError, Error};
 
+#[cfg(feature = "stream")]
+use crate::byte_stream::{widen, ByteStream};
 use crate::retry::{describe_wait, RetryPolicy};
 use crate::rules::Rules;
 use http::{HeaderMap, Method};
@@ -418,12 +420,15 @@ impl Client {
     }
 
     /// Sends the request, waiting and sending it again as the rules for its URL say.
+    ///
+    /// A body that cannot be made again (a stream, feature `stream`) makes the request
+    /// one-shot: it is sent once, and the interval of the URL is the only wait it takes.
     async fn execute(
         &self,
         method: Method,
         url: &str,
         headers: &[(String, String)],
-        payload: Option<&Payload>,
+        payload: Option<Payload>,
         timeout: Option<Duration>,
     ) -> Result<Response, Error> {
         // A URL no rule names is sent without waiting: the interval, the backoff and the 429
@@ -432,7 +437,16 @@ impl Client {
             Some(waits) => waits.retry.clone(),
             None => RetryPolicy::new().without_waits(),
         };
-        let max_attempts = policy.max_attempts.max(1);
+        // A streamed body leaves memory as it is sent, so there is no second copy to send:
+        // such a request is one attempt whatever the policy says. The 5xx and the transport
+        // branches follow `max_attempts`, the 429 and the 401 branches check `one_shot`.
+        let one_shot = payload.as_ref().is_some_and(Payload::is_one_shot);
+        let max_attempts = if one_shot {
+            1
+        } else {
+            policy.max_attempts.max(1)
+        };
+        let mut payload = payload;
         // Attempts spent on 5xx and communication errors, and waits spent on 429, are counted apart.
         let mut retries = 0u32;
         let mut waited_429 = 0u32;
@@ -447,7 +461,7 @@ impl Client {
             let seen = self.generation.load(Ordering::SeqCst);
             let cookie = self.cookie().unwrap_or_default();
             match self
-                .send_once(&method, url, headers, payload, timeout, &cookie)
+                .send_once(&method, url, headers, payload.as_mut(), timeout, &cookie)
                 .await
             {
                 Ok((status, headers, body)) if (200..300).contains(&status) => {
@@ -461,6 +475,7 @@ impl Client {
                     // A 429 is waited out: what Retry-After says (with a margin), otherwise the
                     // configured wait. Zero waits means a 429 is an error at once.
                     if status == 429
+                        && !one_shot
                         && !policy.rate_limit_wait.is_zero()
                         && waited_429 < policy.rate_limit_tries
                     {
@@ -488,7 +503,8 @@ impl Client {
                     // makes is the hook's own answer, and a request that carried no cookie
                     // cannot have had a session to renew.
                     if status == 401 {
-                        let renew = self.unauthorized == Unauthorized::Hook
+                        let renew = !one_shot
+                            && self.unauthorized == Unauthorized::Hook
                             && !relogged
                             && !cookie.is_empty()
                             && !in_hook()
@@ -565,6 +581,9 @@ impl Client {
     /// and tried again. Once a 2xx has arrived the body is the caller's: it is never read for
     /// them, so it is not retried either — a body that breaks off is `Error::Transport`.
     ///
+    /// A request whose own body is a stream (feature `stream`) is sent once here too: the
+    /// body cannot be made again (see [`Client::execute`]).
+    ///
     /// # Errors
     ///
     /// [`Error::Unauthorized`] when the answer is a 401 the hook does not handle, [`Error::Api`]
@@ -575,14 +594,20 @@ impl Client {
         method: Method,
         url: &str,
         headers: &[(String, String)],
-        payload: Option<&Payload>,
+        payload: Option<Payload>,
         timeout: Option<Duration>,
     ) -> Result<StreamResponse, Error> {
         let policy = match self.rules.waits_for(url) {
             Some(waits) => waits.retry.clone(),
             None => RetryPolicy::new().without_waits(),
         };
-        let max_attempts = policy.max_attempts.max(1);
+        let one_shot = payload.as_ref().is_some_and(Payload::is_one_shot);
+        let max_attempts = if one_shot {
+            1
+        } else {
+            policy.max_attempts.max(1)
+        };
+        let mut payload = payload;
         let mut retries = 0u32;
         let mut waited_429 = 0u32;
         let mut relogged = false;
@@ -591,7 +616,7 @@ impl Client {
             let seen = self.generation.load(Ordering::SeqCst);
             let cookie = self.cookie().unwrap_or_default();
             let response = match self
-                .stream_once(&method, url, headers, payload, timeout, &cookie)
+                .stream_once(&method, url, headers, payload.as_mut(), timeout, &cookie)
                 .await
             {
                 Ok(response) => response,
@@ -623,6 +648,7 @@ impl Client {
             }
             // The head says what to do; the body of a 429 or a 5xx is not needed for it.
             if status == 429
+                && !one_shot
                 && !policy.rate_limit_wait.is_zero()
                 && waited_429 < policy.rate_limit_tries
             {
@@ -645,7 +671,8 @@ impl Client {
                 continue;
             }
             if status == 401 {
-                let renew = self.unauthorized == Unauthorized::Hook
+                let renew = !one_shot
+                    && self.unauthorized == Unauthorized::Hook
                     && !relogged
                     && !cookie.is_empty()
                     && !in_hook()
@@ -702,20 +729,19 @@ impl Client {
         }
     }
 
-    /// Builds one attempt: the URL, the headers (the cookie only to the API's own origin) and
-    /// the body.
-    /// One attempt: builds the request afresh and reads the whole answer.
+    /// One attempt: builds the request afresh (the URL, the headers, the body of this try) and
+    /// reads the whole answer.
     async fn send_once(
         &self,
         method: &Method,
         url: &str,
         extra: &[(String, String)],
-        payload: Option<&Payload>,
+        payload: Option<&mut Payload>,
         timeout: Option<Duration>,
         cookie: &str,
     ) -> Result<(u16, HeaderMap, Vec<u8>), Error> {
         let response = self
-            .build(method, url, extra, payload, timeout, cookie)?
+            .build(method, url, extra, one_body(payload), timeout, cookie)?
             .send()
             .await
             .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
@@ -736,11 +762,11 @@ impl Client {
         method: &Method,
         url: &str,
         extra: &[(String, String)],
-        payload: Option<&Payload>,
+        payload: Option<&mut Payload>,
         timeout: Option<Duration>,
         cookie: &str,
     ) -> Result<reqwest::Response, Error> {
-        self.build(method, url, extra, payload, timeout, cookie)?
+        self.build(method, url, extra, one_body(payload), timeout, cookie)?
             .send()
             .await
             .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))
@@ -751,7 +777,7 @@ impl Client {
         method: &Method,
         url: &str,
         extra: &[(String, String)],
-        payload: Option<&Payload>,
+        attempt: Attempt,
         timeout: Option<Duration>,
         cookie: &str,
     ) -> Result<reqwest::RequestBuilder, Error> {
@@ -776,15 +802,14 @@ impl Client {
                 header(&mut headers, name, value, url)?;
             }
         }
-        let body = payload.map(|p| p.bytes.clone()).unwrap_or_default();
-        if let Some(content_type) = payload.and_then(|p| p.content_type) {
+        if let Some(content_type) = attempt.content_type {
             header(&mut headers, "Content-Type", content_type, url)?;
         }
         let mut builder = self
             .http
             .request(method.clone(), target)
             .headers(headers)
-            .body(body);
+            .body(attempt.body);
         // `ureq` had a connect/send/recv timeout apart; `reqwest` has one limit for the whole
         // request (connect and TLS included), so a per-request override is applied here.
         if let Some(timeout) = timeout {
@@ -993,10 +1018,70 @@ impl ClientBuilder {
     }
 }
 
-/// The body of a request, as it is sent (and sent again on a retry).
+/// The body of a request, as it is sent: bytes that can be sent again, or a stream that
+/// cannot.
 struct Payload {
-    bytes: Vec<u8>,
+    /// What goes out as the body.
+    body: Outgoing,
+    /// The `Content-Type` the body came with (the one `json` and `form` set).
     content_type: Option<&'static str>,
+}
+
+/// What one attempt writes as its body.
+enum Outgoing {
+    /// Bytes as they are: every attempt copies them, so a retry costs nothing but the copy.
+    Bytes(Vec<u8>),
+    /// A stream of chunks (feature `stream`): held once and spent on the first attempt, so a
+    /// request with one is sent once.
+    #[cfg(feature = "stream")]
+    Stream(Option<ByteStream>),
+}
+
+impl Payload {
+    /// The `Content-Type` this body came with.
+    fn content_type(&self) -> Option<&'static str> {
+        self.content_type
+    }
+
+    /// Whether this body survives one attempt: bytes do, a stream does not.
+    fn is_one_shot(&self) -> bool {
+        match &self.body {
+            Outgoing::Bytes(_) => false,
+            #[cfg(feature = "stream")]
+            Outgoing::Stream(_) => true,
+        }
+    }
+
+    /// The body of one attempt: the bytes over again, or the stream, which is there only once.
+    fn body_for_attempt(&mut self) -> reqwest::Body {
+        match &mut self.body {
+            Outgoing::Bytes(bytes) => reqwest::Body::from(bytes.clone()),
+            #[cfg(feature = "stream")]
+            Outgoing::Stream(stream) => match stream.take() {
+                Some(stream) => reqwest::Body::wrap_stream(stream),
+                // Only reachable if a streamed body were sent twice; it is not (see
+                // `is_one_shot`). An empty body is the one thing that cannot leak the rest.
+                None => reqwest::Body::from(Vec::new()),
+            },
+        }
+    }
+}
+
+/// What one attempt sends: the body (from the request's body, or an empty one) and the
+/// `Content-Type` that came with it.
+struct Attempt {
+    body: reqwest::Body,
+    content_type: Option<&'static str>,
+}
+
+/// The body of one attempt: bytes are handed over again, a stream is taken out of the payload.
+fn one_body(payload: Option<&mut Payload>) -> Attempt {
+    let content_type = payload.as_ref().and_then(|payload| payload.content_type());
+    let body = payload.map_or_else(
+        || reqwest::Body::from(Vec::new()),
+        Payload::body_for_attempt,
+    );
+    Attempt { body, content_type }
 }
 
 /// What goes into the body of a [`Request`].
@@ -1007,6 +1092,10 @@ enum Body {
     Form(Vec<(String, String)>),
     /// Bytes as they are.
     Bytes(Vec<u8>),
+    /// A stream of bytes (feature `stream`), sent as it is produced: read once, so the
+    /// request is sent once.
+    #[cfg(feature = "stream")]
+    Stream(ByteStream),
 }
 
 /// One request of a [`Client`]: build it, then [`send`](Request::send).
@@ -1078,6 +1167,52 @@ impl<'a> Request<'a> {
         self
     }
 
+    /// Sends `stream` as the body, chunk by chunk, without collecting it first (feature
+    /// `stream`).
+    ///
+    /// The chunks go out as the caller's stream produces them: nothing of the body is held in
+    /// memory, which is how an upload too large for it goes out. Over HTTP/1.1 the body has no
+    /// `Content-Length` and is sent with `Transfer-Encoding: chunked`. Set the `Content-Type`
+    /// with [`header`](Self::header) when it matters.
+    ///
+    /// **Such a request is sent exactly once.** The bytes leave memory as they are written, so
+    /// the body cannot be made a second time: there is no 5xx backoff, no 429 wait-and-retry and
+    /// no 401 retry, whatever the [`Rules`] of the URL say. The first answer is the answer — a
+    /// status that is not a 2xx comes back as the usual [`Error`] ([`Error::Api`], or
+    /// [`Error::Unauthorized`] for a 401 the client does not handle). The interval of the URL is
+    /// still waited, since that wait does not need the body.
+    ///
+    /// A caller that needs the retries has to be able to make the body again: open the source
+    /// (the file, the stream it came from) per try, and send one request per try — the second
+    /// `body_stream` on a fresh source is the retry.
+    ///
+    /// ```no_run
+    /// use reqwest_toolkit::{Client, Error};
+    /// # async fn run(client: &Client, chunks: impl futures_core::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static) -> Result<(), Error> {
+    /// // one request, one pass over the source: a 500 comes back as Error::Api
+    /// client
+    ///     .put("/upload")
+    ///     .header("Content-Type", "application/octet-stream")
+    ///     .body_stream(chunks)
+    ///     .send()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Request::send`], and [`Error::Transport`] when the caller's stream breaks
+    /// off while the body is being sent.
+    #[cfg(feature = "stream")]
+    pub fn body_stream<S, E>(mut self, stream: S) -> Self
+    where
+        S: futures_core::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        self.body = Some(Body::Stream(widen(stream)));
+        self
+    }
+
     /// Overrides the connect and body timeouts of this request (not a whole-request limit;
     /// a large body that keeps moving is not cut off).
     pub fn timeout(mut self, timeout: Duration) -> Self {
@@ -1099,17 +1234,11 @@ impl<'a> Request<'a> {
     /// [`Unauthorized`]),
     /// [`Error::Transport`] when no answer was read, [`Error::Url`] for a path that is not
     /// one, [`Error::Body`] when the body could not be made.
-    pub async fn send(self) -> Result<Response, Error> {
+    pub async fn send(mut self) -> Result<Response, Error> {
         let payload = self.payload()?;
         let url = build_url(self.client.url(&self.path)?, &self.query);
         self.client
-            .execute(
-                self.method,
-                &url,
-                &self.headers,
-                payload.as_ref(),
-                self.timeout,
-            )
+            .execute(self.method, &url, &self.headers, payload, self.timeout)
             .await
     }
 
@@ -1121,37 +1250,39 @@ impl<'a> Request<'a> {
     /// The same as [`Request::send`], plus [`Error::Transport`] when the body breaks off while
     /// the caller reads it.
     #[cfg(feature = "stream")]
-    pub async fn send_stream(self) -> Result<StreamResponse, Error> {
+    pub async fn send_stream(mut self) -> Result<StreamResponse, Error> {
         let payload = self.payload()?;
         let url = build_url(self.client.url(&self.path)?, &self.query);
         self.client
-            .execute_stream(
-                self.method,
-                &url,
-                &self.headers,
-                payload.as_ref(),
-                self.timeout,
-            )
+            .execute_stream(self.method, &url, &self.headers, payload, self.timeout)
             .await
     }
 
-    /// The body as the transport takes it (a JSON or form body becomes bytes).
-    fn payload(&self) -> Result<Option<Payload>, Error> {
-        Ok(match &self.body {
-            None => None,
-            Some(Body::Json(bytes)) => Some(Payload {
-                bytes: bytes.clone().map_err(Error::Body)?,
+    /// The body as the transport takes it (a JSON or form body becomes bytes; a stream is
+    /// handed over as it came, so it is taken out of this request).
+    fn payload(&mut self) -> Result<Option<Payload>, Error> {
+        let Some(body) = self.body.take() else {
+            return Ok(None);
+        };
+        Ok(Some(match body {
+            Body::Json(bytes) => Payload {
+                body: Outgoing::Bytes(bytes.map_err(Error::Body)?),
                 content_type: Some("application/json"),
-            }),
-            Some(Body::Form(fields)) => Some(Payload {
-                bytes: form_encode(fields).into_bytes(),
+            },
+            Body::Form(fields) => Payload {
+                body: Outgoing::Bytes(form_encode(&fields).into_bytes()),
                 content_type: Some("application/x-www-form-urlencoded"),
-            }),
-            Some(Body::Bytes(bytes)) => Some(Payload {
-                bytes: bytes.clone(),
+            },
+            Body::Bytes(bytes) => Payload {
+                body: Outgoing::Bytes(bytes),
                 content_type: None,
-            }),
-        })
+            },
+            #[cfg(feature = "stream")]
+            Body::Stream(stream) => Payload {
+                body: Outgoing::Stream(Some(stream)),
+                content_type: None,
+            },
+        }))
     }
 }
 

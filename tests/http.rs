@@ -156,6 +156,44 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// Reads a body the request sent as chunked (`Transfer-Encoding: chunked`), which is how a
+/// body of unknown length — a streamed one — goes out.
+fn read_chunked(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let mut size = String::new();
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte)?;
+            if byte[0] == b'\n' {
+                break;
+            }
+            if byte[0] != b'\r' {
+                size.push(char::from(byte[0]));
+            }
+        }
+        let size = usize::from_str_radix(size.trim(), 16)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if size == 0 {
+            // The last chunk is followed by the trailer, which is empty here.
+            let mut trailer = String::new();
+            loop {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte)?;
+                trailer.push(char::from(byte[0]));
+                if trailer.ends_with("\r\n") {
+                    return Ok(body);
+                }
+            }
+        }
+        let mut chunk = vec![0u8; size];
+        stream.read_exact(&mut chunk)?;
+        body.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        stream.read_exact(&mut crlf)?;
+    }
+}
+
 fn answer(
     mut stream: TcpStream,
     hits: &Mutex<Vec<Hit>>,
@@ -185,15 +223,25 @@ fn answer(
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string()))
         .collect();
-    let length = headers
+    // A body whose length is not known up front arrives chunked (`Transfer-Encoding`), which
+    // is what a streamed request body goes out as.
+    let chunked = headers
         .iter()
-        .find(|(name, _)| name == "content-length")
-        .and_then(|(_, value)| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = vec![0u8; length];
-    if length > 0 {
-        stream.read_exact(&mut body)?;
-    }
+        .any(|(name, value)| name == "transfer-encoding" && value.eq_ignore_ascii_case("chunked"));
+    let body = if chunked {
+        read_chunked(&mut stream)?
+    } else {
+        let length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        if length > 0 {
+            stream.read_exact(&mut body)?;
+        }
+        body
+    };
     hits.lock().unwrap().push(Hit {
         method,
         path,
@@ -1127,4 +1175,202 @@ async fn a_streamed_answer_that_is_not_a_2xx_is_an_error() {
 
     assert_eq!(error.status(), Some(404));
     assert!(error.to_string().contains("no such thing"));
+}
+
+/// A body the client has to write as it goes: the chunks of an upload, made by hand so the
+/// tests need no adapter crate.
+#[cfg(feature = "stream")]
+struct Chunks(std::vec::IntoIter<bytes::Bytes>);
+
+#[cfg(feature = "stream")]
+impl Chunks {
+    fn of(chunks: &[&'static [u8]]) -> Self {
+        Self(
+            chunks
+                .iter()
+                .map(|chunk| bytes::Bytes::from_static(chunk))
+                .collect::<Vec<_>>()
+                .into_iter(),
+        )
+    }
+}
+
+#[cfg(feature = "stream")]
+impl futures_core::Stream for Chunks {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.0.next().map(Ok))
+    }
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_body_arrives_complete_and_in_order() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let client = client(&server, clock);
+
+    client
+        .put("/upload")
+        .header("Content-Type", "application/octet-stream")
+        .body_stream(Chunks::of(&[b"first;", b"second;", b"third"]))
+        .send()
+        .await
+        .expect("a 200");
+
+    let hits = server.hits();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].method, "PUT");
+    assert_eq!(hits[0].path, "/upload");
+    assert_eq!(
+        hits[0].header("content-type"),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        hits[0].body, b"first;second;third",
+        "the chunks arrive complete and in the order they were written"
+    );
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_body_is_sent_once_even_when_the_server_answers_500() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(500).body("not now"));
+    server.reply(Reply::new(200));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.rules_mut().fallback_mut().retry.max_attempts = 3;
+    client.rules_mut().fallback_mut().retry.base_delay = Duration::from_millis(500);
+
+    let error = client
+        .put("/upload")
+        .body_stream(Chunks::of(&[b"payload"]))
+        .send()
+        .await
+        .expect_err("the one answer is a 500");
+
+    assert_eq!(error.status(), Some(500));
+    assert_eq!(
+        server.hits().len(),
+        1,
+        "a body that cannot be made again is not sent again"
+    );
+    assert_eq!(
+        clock.sleeps(),
+        Vec::<Duration>::new(),
+        "no backoff, since no second try follows"
+    );
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_body_does_not_wait_out_a_429() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(429).header("Retry-After", "2"));
+    server.reply(Reply::new(200));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.rules_mut().fallback_mut().retry.rate_limit_wait = Duration::from_secs(3600);
+    client.rules_mut().fallback_mut().retry.rate_limit_tries = 3;
+
+    let error = client
+        .put("/upload")
+        .body_stream(Chunks::of(&[b"payload"]))
+        .send()
+        .await
+        .expect_err("a 429 is not waited out for a streamed body");
+
+    assert_eq!(error.status(), Some(429));
+    assert_eq!(server.hits().len(), 1);
+    assert_eq!(clock.sleeps(), Vec::<Duration>::new());
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_body_is_not_sent_again_after_a_401() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(401));
+    server.reply(Reply::new(200));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=old")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let hook_calls = Arc::clone(&calls);
+    client.on_unauthorized(move |client| {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        client.set_cookie("auth=new");
+        Box::pin(async { Ok(()) })
+    });
+
+    let error = client
+        .put("/upload")
+        .body_stream(Chunks::of(&[b"payload"]))
+        .send()
+        .await
+        .expect_err("the 401 is the caller's");
+
+    assert_eq!(error.status(), Some(401));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the hook does not run: a streamed body cannot follow it"
+    );
+    let hits = server.hits();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].header("cookie"), Some("auth=old"));
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_body_goes_out_chunked_without_a_length() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let client = client(&server, clock);
+
+    client
+        .put("/upload")
+        .body_stream(Chunks::of(&[b"chunk one", b"chunk two"]))
+        .send()
+        .await
+        .expect("a 200");
+
+    let hits = server.hits();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].header("content-length"),
+        None,
+        "a streamed length is not known up front"
+    );
+    assert_eq!(hits[0].header("transfer-encoding"), Some("chunked"));
+    assert_eq!(hits[0].body, b"chunk onechunk two");
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test]
+async fn a_streamed_body_still_waits_the_interval() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    let mut client = client(&server, Arc::clone(&clock));
+    client.rules_mut().fallback_mut().interval.min_interval = Duration::from_millis(200);
+
+    client.get("/x").send().await.expect("a 200");
+    client
+        .put("/upload")
+        .body_stream(Chunks::of(&[b"payload"]))
+        .send()
+        .await
+        .expect("a 200");
+
+    // The interval does not need the body, so a body that cannot be made again still waits.
+    assert_eq!(clock.sleeps(), vec![Duration::from_millis(200)]);
+    assert_eq!(server.hits().len(), 2);
 }

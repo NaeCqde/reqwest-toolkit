@@ -70,3 +70,7 @@ jobs:
               run: cargo fmt --all --check
             - name: clippy
               run: cargo clippy --locked --all-targets -- -D warnings
+            - name: clippy (stream)
+              run: cargo clippy --locked --all-targets --features stream -- -D warnings
+            - name: clippy (no default features)
+              run: cargo clippy --locked --all-targets --no-default-features -- -D warnings

@@ -1380,6 +1380,8 @@ dependencies = [
 name = "reqwest-toolkit"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-core",
  "http",
  "regex",
  "reqwest",
