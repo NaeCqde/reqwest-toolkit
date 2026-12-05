@@ -46,6 +46,8 @@
 //!
 //! See `README.md` of the crate for the defaults and how to change them.
 
+#[cfg(feature = "stream")]
+mod byte_stream;
 mod client;
 mod clock;
 mod error;

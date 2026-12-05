@@ -148,7 +148,7 @@ reqwest の残りの機能は、名前をそのまま使って選べます(`defa
 
 | feature | 何ができる |
 |---|---|
-| `stream` | `Request::send_stream()` で本文を逐次読む(`StreamResponse::chunk`。受け取った分だけメモリに載る) |
+| `stream` | `Request::send_stream()` で応答の本文を逐次読む(`StreamResponse::chunk`。受け取った分だけメモリに載る)と、`Request::body_stream()` で要求の本文を逐次送る |
 | `multipart` | `Request::multipart` |
 | `cookies` | reqwest 自身のクッキー保管庫(このクレートは `Cookie` ヘッダを自前で付けるので不要) |
 | `json` | `Request::json`(このクレートは自前で `serde_json` を使うので不要) |
@@ -182,6 +182,25 @@ while let Some(chunk) = answer.chunk().await? {
 - `max_delay` が 0 のときは「上限なし」として扱います(`base_delay` だけ設定しても効くように)
 - 使うには `features = ["stream"]` を有効にします
 
+## 本文を少しずつ送る(`stream`)
+
+送る本文がメモリに載らないほど大きいときは、`body_stream` にストリームを渡します。溜めずに、出てきた分から順に送ります(HTTP/1.1 では長さが決まらないので `Content-Length` は付かず、`Transfer-Encoding: chunked` になります)。
+
+```rust
+let chunks: impl Stream<Item = Result<bytes::Bytes, E>> + Send + 'static = file_chunks();
+client
+    .put("/upload")
+    .header("Content-Type", "application/octet-stream")
+    .body_stream(chunks)
+    .send()
+    .await?;
+```
+
+- **このリクエストは 1 回しか送りません。** 本文は書いた端から消えるので作り直せません。`Rules` の設定に関係なく、5xx の後退・429 の待ち直し・401 のフック後の再送はせず、最初の応答がそのまま結果になります(2xx 以外は `Error::Api`、フックが扱わない 401 は `Error::Unauthorized`)
+- 間隔(`RequestInterval`)の待ちだけは本文を必要としないので、いつもどおり効きます
+- 再試行が要るなら、本文の出どころ(ファイル、元のストリーム)を試行ごとに開き直し、`body_stream` を毎回呼びます。それをしない再試行は本文が二度目に空になるだけです
+- 使うには `features = ["stream"]` を有効にします(無効だと `body_stream` は存在しません。`cargo build --no-default-features` はそのまま通ります)
+
 ## 使っている側
 
 - [`vrchat-toolkit`](https://github.com/NaeCqde/vrchat-toolkit) — `crates/vrchat-toolkit-api` がこのクレートの薄い層(VRChat のベース URL と `User-Agent`、既定の待ち時間)です
@@ -189,8 +208,11 @@ while let Some(chunk) = answer.chunk().await? {
 ## ビルド
 
 ```sh
-cargo test            # 単体 28 件 + 統合 28 件 + doc 3 件
+cargo test                                  # 単体 28 件 + 統合 28 件 + doc 3 件
+cargo test --features stream                # 単体 29 件 + 統合 38 件 + doc 4 件
 cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features stream -- -D warnings
+cargo clippy --all-targets --no-default-features -- -D warnings
 ```
 
 MIT。
