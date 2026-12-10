@@ -3,10 +3,10 @@
 //!
 //! It is a small jar, not a browser's: one cookie per `Set-Cookie` header, `Domain`, `Path`,
 //! `Secure`, `Expires` and `Max-Age` followed as RFC 6265 writes them (a cookie without
-//! `Domain` is host-only, a domain the request host is not part of is ignored, `__Host-` and
-//! `__Secure-` names are checked), and a cookie that cannot be read is skipped. Nothing is
-//! read from or written to a disk, and a cookie without an `Expires`/`Max-Age` lives as long
-//! as the client.
+//! `Domain` is host-only, an IP host only ever matches itself, a domain the request host is
+//! not part of is ignored, `__Host-` and `__Secure-` names are checked), and a cookie that
+//! cannot be read is skipped. Nothing is read from or written to a disk, and a cookie without
+//! an `Expires`/`Max-Age` lives as long as the client.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -282,11 +282,27 @@ fn default_path(request: &str) -> String {
 }
 
 /// Whether `host` is `domain` or a subdomain of it.
+///
+/// An IP address only matches itself, never a suffix of itself: RFC 6265's `domain-match`
+/// says a suffix match needs a host name, so `Domain=0.0.1` from `127.0.0.1` is not a cookie
+/// for `10.0.0.1`.
 fn domain_matches(host: &str, domain: &str) -> bool {
+    if is_ip(host) || is_ip(domain) {
+        return host == domain;
+    }
     host == domain
         || (host.len() > domain.len()
             && host.ends_with(domain)
             && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+/// Whether `host` is an IP address, with or without the brackets of an IPv6 URL host.
+fn is_ip(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// Whether a request path is one a cookie of `path` goes to: the same, or one below it.
@@ -378,11 +394,14 @@ fn parse_http_date(text: &str) -> Option<SystemTime> {
     let month = month?;
     let day = day?;
     let year = year?;
-    if !(1..=31).contains(&day) || !(1..=12).contains(&month) {
+    // RFC 6265 5.1.1: a cookie date whose year is outside 1601..=9999 does not parse. The
+    // bound also keeps `days_from_civil` far from an overflow, whatever a server sends.
+    if !(1601..=9999).contains(&year) || !(1..=31).contains(&day) || !(1..=12).contains(&month) {
         return None;
     }
-    let seconds =
-        days_from_civil(year, month, day) * 86_400 + i64::from(hour * 3600 + minute * 60 + second);
+    let seconds = days_from_civil(year, month, day)
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour * 3600 + minute * 60 + second))?;
     if seconds >= 0 {
         UNIX_EPOCH.checked_add(Duration::from_secs(seconds as u64))
     } else {
@@ -583,6 +602,32 @@ mod tests {
         assert!(parse_http_date("Sat, 01 Jan 1966 00:00:00 GMT").is_some());
         assert_eq!(parse_http_date("tomorrow"), None);
         assert_eq!(parse_http_date("Sun, 99 Nov 1994 08:49:37 GMT"), None);
+        // RFC 6265's range, and the overflow a huge year used to reach.
+        assert_eq!(parse_http_date("Sun, 06 Nov 1600 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 10000 08:49:37 GMT"), None);
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 999999999999999 08:49:37 GMT"),
+            None
+        );
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 9223372036854775807 08:49:37 GMT"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_ip_host_only_matches_itself() {
+        // RFC 6265's domain-match: an IP address is never a suffix of another host.
+        assert!(
+            parse_set_cookie(&url("http://127.0.0.1/login"), "auth=secret; Domain=0.0.1").is_none()
+        );
+        assert!(parse_set_cookie(
+            &url("http://127.0.0.1/login"),
+            "auth=secret; Domain=127.0.0.1"
+        )
+        .is_some());
+        assert!(!domain_matches("10.0.0.1", "0.0.1"));
+        assert!(domain_matches("127.0.0.1", "127.0.0.1"));
     }
 
     #[test]

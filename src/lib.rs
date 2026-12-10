@@ -64,8 +64,8 @@
 //! A `Set-Cookie` on **any** answer — a redirect on the way, a 429, the last 2xx — is put in
 //! the jar of the client ([`Client::cookies`], [`Client::clear_cookies`]), and the cookies that
 //! match a URL ([`Cookie::matches`]: host with its subdomains only when the server named a
-//! `Domain`, path, and https for a `Secure` one) are sent back on the next request. `Expires`
-//! and `Max-Age` are followed, a cookie the server expired is dropped, and
+//! `Domain`, an IP host only itself, path, and https for a `Secure` one) are sent back on the
+//! next request. `Expires` and `Max-Age` are followed, a cookie the server expired is dropped, and
 //! `__Host-`/`__Secure-` cookies are only kept when they keep their promises. It is parsed by
 //! hand — no dependency on `reqwest`'s cookie store — and nothing of it is written to a disk.
 //! The session cookie of [`ClientBuilder::cookie`] is separate from the jar and still goes to

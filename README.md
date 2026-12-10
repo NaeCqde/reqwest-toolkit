@@ -39,7 +39,7 @@ async fn main() -> Result<(), Error> {
 
 - リダイレクトは既定では追いません(`Cookie` とヘッダが別ホストへ移らないように)。3xx は `Error::Api` です。`Redirect::Follow { limit }` を入れたときだけ追い、答えは最後の 1 つ、`Response::url()` がその URL です
 - 呼び出し元の `Cookie` と、`header(..)` で付けたヘッダは**ベース URL と同一 origin** にだけ送ります(`same_origin`: スキーム・ホスト・ポート)。`User-Agent` だけは既定で全ホストへ乗ります(下の表)
-- **サーバーが返した Cookie**(`Set-Cookie`)は、その応答が何であれ(2xx、429、途中のリダイレクト)クライアントが保持し、合う URL にだけ送り返します。ホスト・`Path`・`Secure`・`Expires`/`Max-Age` を見て、`Domain` が無ければ host-only、`__Host-`/`__Secure-` の約束は破りません。保持しているのは `Client::cookies()`、捨てるのは `Client::clear_cookies()` です(ディスクには書きません)
+- **サーバーが返した Cookie**(`Set-Cookie`)は、その応答が何であれ(2xx、429、途中のリダイレクト)クライアントが保持し、合う URL にだけ送り返します。ホスト・`Path`・`Secure`・`Expires`/`Max-Age` を見て、`Domain` が無ければ host-only、IP アドレスのホストは完全一致だけ(`Domain=0.0.1` が `10.0.0.1` に渡ることはありません)、`__Host-`/`__Secure-` の約束は破りません。`Expires` は RFC 6265 の 1601–9999 年だけを読みます。保持しているのは `Client::cookies()`、捨てるのは `Client::clear_cookies()` です(ディスクには書きません)
 - 待ちはすべて `Clock` を通すので、テストは実時間を待たずにリトライ・429・間隔を確かめられます(`tests/http.rs` は `TcpListener` 相手にそれをやっています)
 - 401 が同時に何本も来ても、**ログインは 1 回**です。最初のリクエストがフックを実行し、その間に 401 になったリクエストは待って、新しい Cookie で送り直します(`generation` で判定)。フックが失敗した場合、そのエラーはフックを実行したリクエストの呼び出し元に返り、待っていたリクエストは順にフックを試します
 
