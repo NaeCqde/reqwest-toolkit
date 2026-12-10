@@ -876,7 +876,11 @@ impl Client {
             }
             // A body that cannot be made again (a streamed one) is not sent twice: the
             // `307`/`308` answer is the answer.
-            if same_body && payload.as_ref().is_some_and(|payload| payload.is_one_shot()) {
+            if same_body
+                && payload
+                    .as_ref()
+                    .is_some_and(|payload| payload.is_one_shot())
+            {
                 return Ok(response);
             }
             hops += 1;
