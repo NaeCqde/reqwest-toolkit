@@ -1,8 +1,9 @@
 //! An async HTTP client for one REST API: retries, 429 handling, a request interval.
 //!
 //! Everything that goes to the API goes through a [`Client`]: one client is one session
-//! (its `Cookie` header and the headers it was given) and one set of waits per URL pattern
-//! ([`Rules`]: the retry policy and the request interval of each URL). The client only carries requests and answers — what the API answers is the
+//! (its `Cookie` header, the headers it was given, and the cookies the API sends back) and one
+//! set of waits per URL pattern ([`Rules`]: the retry policy and the request interval of each
+//! URL). The client only carries requests and answers — what the API answers is the
 //! business of the caller.
 //!
 //! ```no_run
@@ -40,20 +41,35 @@
 //! * Every wait goes through [`Clock`], which a test replaces with one that moves without
 //!   waiting.
 //!
-//! The cookie and the SDK headers are only sent to the origin of the base URL (the same
-//! scheme, host and port), and redirects are not followed, so they cannot leak to another
-//! host. Three switches change that for a client that needs it — a scrape client that talks to
-//! many hosts:
+//! The session cookie and the unscoped headers (`header(...)`) are only sent to the origin of
+//! the base URL (the same scheme, host and port), and redirects are not followed, so they
+//! cannot leak to another host. Three switches change that for a client that needs it — a
+//! scrape client that talks to many hosts:
 //!
-//! * [`ClientBuilder::any_host`] sends the builder headers (`User-Agent` and `header(...)`) to
-//!   every host a full URL names. The cookie is never widened: it stays a session of the base
-//!   URL and only goes to its origin.
+//! * [`ClientBuilder::header_for`] scopes a header by URL patterns, the same kind of pattern
+//!   [`Rules`] takes: `header_for(["*"], ..)` is a header for every host (that is what the
+//!   default `User-Agent` does), `header_for(["https://a.example/*"], ..)` one for a single
+//!   API. An unscoped [`ClientBuilder::header`] keeps to the base origin. The session cookie
+//!   of [`ClientBuilder::cookie`] is never widened: it stays a session of the base URL.
 //! * [`ClientBuilder::redirect`] with [`Redirect::Follow`] follows up to `limit` redirects and
 //!   answers with the last one; [`Response::url`] says which URL that was. Every hop is built
-//!   afresh, so a chain that crosses hosts still leaves the cookie, the builder headers and
-//!   the headers of the one request behind.
+//!   afresh, so a chain that crosses hosts still leaves the session cookie, the headers and
+//!   the headers of the one request behind — except the cookies of the jar, which follow
+//!   their own hosts as in a browser.
 //! * [`ClientBuilder::proxy`] sends every request of the client through one proxy
 //!   (`reqwest::Proxy::all`).
+//!
+//! # Cookies
+//!
+//! A `Set-Cookie` on **any** answer — a redirect on the way, a 429, the last 2xx — is put in
+//! the jar of the client ([`Client::cookies`], [`Client::clear_cookies`]), and the cookies that
+//! match a URL ([`Cookie::matches`]: host with its subdomains only when the server named a
+//! `Domain`, path, and https for a `Secure` one) are sent back on the next request. `Expires`
+//! and `Max-Age` are followed, a cookie the server expired is dropped, and
+//! `__Host-`/`__Secure-` cookies are only kept when they keep their promises. It is parsed by
+//! hand — no dependency on `reqwest`'s cookie store — and nothing of it is written to a disk.
+//! The session cookie of [`ClientBuilder::cookie`] is separate from the jar and still goes to
+//! the base origin only.
 //!
 //! See `README.md` of the crate for the defaults and how to change them.
 
@@ -61,6 +77,7 @@
 mod byte_stream;
 mod client;
 mod clock;
+mod cookie;
 mod error;
 mod interval;
 mod retry;
@@ -73,6 +90,7 @@ pub use client::{
     UnauthorizedHook, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
 };
 pub use clock::{Clock, SystemClock};
+pub use cookie::Cookie;
 pub use error::{ApiError, Error, PatternError};
 pub use interval::RequestInterval;
 pub use retry::RetryPolicy;

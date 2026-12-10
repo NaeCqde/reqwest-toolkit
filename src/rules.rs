@@ -82,36 +82,73 @@ impl Default for Waits {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Rule {
-    source: String,
     pattern: Pattern,
     waits: Waits,
 }
 
-impl Clone for Rule {
-    fn clone(&self) -> Self {
-        // A pattern is not cloneable in `urlpattern`, and a source that parsed once parses
-        // again, so a rule is cloned through its text.
-        let pattern = match &self.pattern {
-            Pattern::Any => Pattern::Any,
-            Pattern::Url(_) => Pattern::Url(Box::new(
-                compile(&self.source).expect("a source that compiled before compiles again"),
-            )),
-        };
-        Self {
-            source: self.source.clone(),
-            pattern,
-            waits: self.waits.clone(),
+/// A URL pattern: `"*"` (every URL) or one of `urlpattern`, matched over the whole URL.
+///
+/// The waits of a [`Rules`] are found with it, and so are the URLs a header of the client is
+/// sent to (see [`ClientBuilder::header_for`](crate::ClientBuilder::header_for)).
+#[derive(Debug)]
+pub(crate) struct Pattern {
+    /// The text it was written as: a `urlpattern` cannot be cloned, and text that parsed once
+    /// parses again, so a pattern is cloned through its source.
+    source: String,
+    kind: Kind,
+}
+
+#[derive(Debug)]
+enum Kind {
+    /// `"*"`: matches every URL, and is less specific than anything else.
+    Any,
+    Url(Box<UrlPattern<Regex>>),
+}
+
+impl Pattern {
+    /// Reads `source`: `"*"` is every URL, anything else has to be a `urlpattern`.
+    pub(crate) fn parse(source: &str) -> Result<Self, PatternError> {
+        if source == "*" {
+            return Ok(Self {
+                source: "*".to_owned(),
+                kind: Kind::Any,
+            });
+        }
+        Ok(Self {
+            source: source.to_owned(),
+            kind: Kind::Url(Box::new(compile(source)?)),
+        })
+    }
+
+    /// The pattern as it was written.
+    pub(crate) fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Whether this is the `"*"` pattern, the least specific one there is.
+    pub(crate) fn is_any(&self) -> bool {
+        matches!(self.kind, Kind::Any)
+    }
+
+    /// Whether `url` is one this pattern names.
+    pub(crate) fn matches(&self, url: &Url) -> bool {
+        match &self.kind {
+            Kind::Any => true,
+            Kind::Url(pattern) => pattern
+                .exec(UrlPatternMatchInput::Url(url.clone()))
+                .ok()
+                .flatten()
+                .is_some(),
         }
     }
 }
 
-#[derive(Debug)]
-enum Pattern {
-    /// `"*"`: matches every URL, and is less specific than anything else.
-    Any,
-    Url(Box<UrlPattern<Regex>>),
+impl Clone for Pattern {
+    fn clone(&self) -> Self {
+        Self::parse(&self.source).expect("a source that compiled before compiles again")
+    }
 }
 
 impl Rules {
@@ -136,14 +173,8 @@ impl Rules {
     ///
     /// [`PatternError`] when `pattern` is not a URL pattern.
     pub fn rule(mut self, pattern: &str, waits: Waits) -> Result<Self, PatternError> {
-        let compiled = if pattern == "*" {
-            Pattern::Any
-        } else {
-            Pattern::Url(Box::new(compile(pattern)?))
-        };
         self.rules.push(Rule {
-            source: pattern.to_owned(),
-            pattern: compiled,
+            pattern: Pattern::parse(pattern)?,
             waits,
         });
         Ok(self)
@@ -154,15 +185,10 @@ impl Rules {
     /// no other rule names, whatever order it is in.
     #[must_use]
     pub fn fallback(mut self, waits: Waits) -> Self {
-        match self
-            .rules
-            .iter_mut()
-            .find(|rule| matches!(rule.pattern, Pattern::Any))
-        {
+        match self.rules.iter_mut().find(|rule| rule.pattern.is_any()) {
             Some(rule) => rule.waits = waits,
             None => self.rules.push(Rule {
-                source: "*".to_owned(),
-                pattern: Pattern::Any,
+                pattern: Pattern::parse("*").expect("\"*\" is every URL"),
                 waits,
             }),
         }
@@ -172,16 +198,11 @@ impl Rules {
     /// The waits of the `"*"` rule, added when there is none: what a client that waits the
     /// same way everywhere changes in place.
     pub fn fallback_mut(&mut self) -> &mut Waits {
-        if let Some(index) = self
-            .rules
-            .iter()
-            .position(|rule| matches!(rule.pattern, Pattern::Any))
-        {
+        if let Some(index) = self.rules.iter().position(|rule| rule.pattern.is_any()) {
             return &mut self.rules[index].waits;
         }
         self.rules.push(Rule {
-            source: "*".to_owned(),
-            pattern: Pattern::Any,
+            pattern: Pattern::parse("*").expect("\"*\" is every URL"),
             waits: Waits::none(),
         });
         let last = self.rules.len() - 1;
@@ -198,10 +219,10 @@ impl Rules {
         let url = Url::parse(url).ok()?;
         let mut best: Option<(usize, usize, &Rule)> = None;
         for rule in &self.rules {
-            if !rule.matches(&url) {
+            if !rule.pattern.matches(&url) {
                 continue;
             }
-            let (literal, total) = specificity(&rule.source);
+            let (literal, total) = specificity(rule.pattern.source());
             let better = match best {
                 None => true,
                 Some((best_literal, best_total, _)) => {
@@ -229,7 +250,7 @@ impl Rules {
 
     /// The patterns, in the order they were given.
     pub fn patterns(&self) -> impl Iterator<Item = &str> {
-        self.rules.iter().map(|rule| rule.source.as_str())
+        self.rules.iter().map(|rule| rule.pattern.source())
     }
 }
 
@@ -253,19 +274,6 @@ fn compile(source: &str) -> Result<UrlPattern<Regex>, PatternError> {
     })
 }
 
-impl Rule {
-    fn matches(&self, url: &Url) -> bool {
-        match &self.pattern {
-            Pattern::Any => true,
-            Pattern::Url(pattern) => pattern
-                .exec(UrlPatternMatchInput::Url(url.clone()))
-                .ok()
-                .flatten()
-                .is_some(),
-        }
-    }
-}
-
 impl fmt::Display for Rules {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.rules.is_empty() {
@@ -275,7 +283,7 @@ impl fmt::Display for Rules {
             if index > 0 {
                 f.write_str(", ")?;
             }
-            write!(f, "{}", rule.source)?;
+            write!(f, "{}", rule.pattern.source())?;
         }
         Ok(())
     }
