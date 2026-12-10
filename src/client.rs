@@ -1,19 +1,20 @@
 //! The client: its settings, its request builder, and the loop that retries.
 
 use crate::clock::{Clock, SystemClock};
+use crate::cookie::{Cookie, CookieJar};
 use crate::error::{ApiError, Error};
 
 #[cfg(feature = "stream")]
 use crate::byte_stream::{widen, ByteStream};
 use crate::retry::{describe_wait, RetryPolicy};
-use crate::rules::Rules;
+use crate::rules::{Pattern, Rules};
 use http::{HeaderMap, Method};
 use serde::Serialize;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex as AsyncMutex;
 
 tokio::task_local! {
@@ -78,11 +79,13 @@ pub enum Redirect {
     /// is the URL that finally answered. A chain longer than `limit` is
     /// [`Error::Transport`].
     ///
-    /// Every hop is built afresh, so the rule of the client still holds: the cookie is only
-    /// sent to the origin of the base URL, and the builder headers only there (or everywhere
-    /// with [`ClientBuilder::any_host`]). The headers of the one request
-    /// ([`Request::header`]) stay on their own origin too. A redirect that crosses hosts
-    /// therefore leaves them behind.
+    /// Every hop is built afresh, so the rule of the client still holds: the session cookie
+    /// ([`ClientBuilder::cookie`]) is only sent to the origin of the base URL, and a builder
+    /// header only where its patterns say ([`ClientBuilder::header_for`]) — or, for the one
+    /// from [`ClientBuilder::header`], only to the base origin. The headers of the one
+    /// request ([`Request::header`]) stay on their own origin too. A redirect that crosses
+    /// hosts therefore leaves them behind. The cookies of the jar are the exception on
+    /// purpose: a hop to another host gets the ones that match that host, as a browser does.
     Follow {
         /// How many redirects one request follows before the chain is given up.
         limit: usize,
@@ -158,6 +161,48 @@ where
     Ok(patterns)
 }
 
+/// One header the client carries, and the URLs it is for.
+#[derive(Debug, Clone)]
+struct HeaderScope {
+    /// The patterns it goes to. Empty means the origin of the base URL only, which is what
+    /// [`ClientBuilder::header`] sets; `"*"` is every URL.
+    patterns: Vec<Pattern>,
+    name: String,
+    value: String,
+}
+
+impl HeaderScope {
+    /// Whether this header goes to `url` (already parsed, since the request needs it too).
+    fn applies_to(&self, url: &reqwest::Url, base_url: &str) -> bool {
+        if self.patterns.is_empty() {
+            return same_origin(url.as_str(), base_url);
+        }
+        self.patterns.iter().any(|pattern| pattern.matches(url))
+    }
+}
+
+/// Reads the patterns a header is scoped by: trimmed, each one a URL pattern, `"*"` for every
+/// URL. A pattern that names nothing, and a list that holds none at all, is an error.
+fn read_scopes<I, S>(patterns: I) -> Result<Vec<Pattern>, Error>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut scopes = Vec::new();
+    for entry in patterns {
+        let entry = entry.as_ref();
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Pattern(entry.to_owned()));
+        }
+        scopes.push(Pattern::parse(trimmed).map_err(Error::PatternInvalid)?);
+    }
+    if scopes.is_empty() {
+        return Err(Error::Pattern(String::new()));
+    }
+    Ok(scopes)
+}
+
 /// Where the client tells what it waits for.
 pub type Notifier = dyn Fn(&str) + Send + Sync + 'static;
 
@@ -186,12 +231,12 @@ pub struct Client {
     user_agent: String,
     http: reqwest::Client,
     cookie: Mutex<Option<String>>,
-    headers: Vec<(String, String)>,
+    headers: Vec<HeaderScope>,
+    cookies: Mutex<CookieJar>,
     rules: Rules,
     last_request: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
     redirect: Redirect,
-    any_host: bool,
     unauthorized: Unauthorized,
     hook: Option<Hook>,
     notifier: Arc<Notifier>,
@@ -250,15 +295,51 @@ impl Client {
         *self.cookie.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Adds (or replaces) a header every request carries (`X-Client-Version`, ...).
+    /// Adds (or replaces) a header every request to the base URL's origin carries
+    /// (`X-Client-Version`, ...).
+    ///
+    /// It does not reach another host: for a header that is scoped by URL patterns, set it on
+    /// the builder with [`ClientBuilder::header_for`].
     pub fn set_header(&mut self, name: impl Into<String>, value: impl Into<String>) {
         let name = name.into();
         let value = value.into();
-        if let Some(existing) = self.headers.iter_mut().find(|(n, _)| *n == name) {
-            existing.1 = value;
+        if let Some(existing) = self
+            .headers
+            .iter_mut()
+            .find(|header| header.patterns.is_empty() && header.name == name)
+        {
+            existing.value = value;
         } else {
-            self.headers.push((name, value));
+            self.headers.push(HeaderScope {
+                patterns: Vec::new(),
+                name,
+                value,
+            });
         }
+    }
+
+    /// The cookies of the client's jar: what the API sent back with `Set-Cookie` and that has
+    /// not expired (a session cookie the caller set with [`cookie`](Self::cookie) is not
+    /// one of them; it goes to the base origin only, as before).
+    ///
+    /// The jar is fed by every answer of the client, the redirects it follows included, and
+    /// the cookies it holds are sent back to the URL each one matches
+    /// ([`Cookie::matches`]). Nothing of it touches a disk.
+    #[must_use]
+    pub fn cookies(&self) -> Vec<Cookie> {
+        self.cookies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .snapshot(SystemTime::now())
+    }
+
+    /// Drops every cookie of the jar (the session cookie of [`cookie`](Self::cookie) is not
+    /// one of them; [`clear_cookie`](Self::clear_cookie) drops that).
+    pub fn clear_cookies(&self) {
+        self.cookies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// The waits of every URL: the interval between requests and the retry policy, per pattern.
@@ -417,6 +498,47 @@ impl Client {
         Request::new(self, Method::DELETE, path.into())
     }
 
+    /// The `Cookie` header of a request to `url`: the session cookie the caller set, when
+    /// `url` is on the origin of the base URL, and the jar's cookies that match `url`.
+    fn cookie_header(&self, url: &reqwest::Url) -> Option<String> {
+        let mut parts = Vec::new();
+        if same_origin(url.as_str(), &self.base_url) {
+            if let Some(cookie) = self.cookie().filter(|cookie| !cookie.is_empty()) {
+                parts.push(cookie);
+            }
+        }
+        if let Some(jar) = self
+            .cookies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .header_for(url, SystemTime::now())
+        {
+            parts.push(jar);
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    /// Stores the cookies an answer from `url` set, so the next request to a URL they match
+    /// sends them again.
+    fn store_cookies(&self, url: &str, headers: &HeaderMap) {
+        let Ok(url) = reqwest::Url::parse(url) else {
+            return;
+        };
+        let mut candidates = Vec::new();
+        for value in headers.get_all(http::header::SET_COOKIE).iter() {
+            if let Ok(text) = value.to_str() {
+                candidates.push(text.to_owned());
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let mut jar = self.cookies.lock().unwrap_or_else(|e| e.into_inner());
+        for header in candidates {
+            jar.store(&url, &header);
+        }
+    }
+
     /// Waits out the interval of this client, then records the request: called right
     /// before every attempt goes out. A URL the rules leave out is neither waited for nor
     /// recorded, so it does not delay the requests that are waited for.
@@ -518,7 +640,7 @@ impl Client {
             let seen = self.generation.load(Ordering::SeqCst);
             let cookie = self.cookie().unwrap_or_default();
             match self
-                .send_once(&method, url, headers, payload.as_mut(), timeout, &cookie)
+                .send_once(&method, url, headers, payload.as_mut(), timeout)
                 .await
             {
                 Ok((status, headers, body, url)) if (200..300).contains(&status) => {
@@ -674,7 +796,7 @@ impl Client {
             let seen = self.generation.load(Ordering::SeqCst);
             let cookie = self.cookie().unwrap_or_default();
             let response = match self
-                .stream_once(&method, url, headers, payload.as_mut(), timeout, &cookie)
+                .stream_once(&method, url, headers, payload.as_mut(), timeout)
                 .await
             {
                 Ok(response) => response,
@@ -797,10 +919,9 @@ impl Client {
         extra: &[(String, String)],
         payload: Option<&mut Payload>,
         timeout: Option<Duration>,
-        cookie: &str,
     ) -> Result<(u16, HeaderMap, Vec<u8>, String), Error> {
         let response = self
-            .send_following(method, url, extra, payload, timeout, cookie)
+            .send_following(method, url, extra, payload, timeout)
             .await?;
         let final_url = response.url().to_string();
         let status = response.status().as_u16();
@@ -822,9 +943,8 @@ impl Client {
         extra: &[(String, String)],
         payload: Option<&mut Payload>,
         timeout: Option<Duration>,
-        cookie: &str,
     ) -> Result<reqwest::Response, Error> {
-        self.send_following(method, url, extra, payload, timeout, cookie)
+        self.send_following(method, url, extra, payload, timeout)
             .await
     }
 
@@ -832,9 +952,11 @@ impl Client {
     /// answer that is not a redirect is returned.
     ///
     /// The hops are sent by [`Client::build`] like any other request, so the cookie and the
-    /// headers still only go to the origin of the base URL: reqwest's own redirect following
-    /// is not used, because it would carry the request's headers to whatever host the chain
-    /// names (it strips `Authorization` and `Cookie` only).
+    /// headers still only go where they belong, and every hop's `Set-Cookie` is put in the jar
+    /// before the next one is built: a login that answers a redirect stores its cookie too.
+    ///
+    /// reqwest's own redirect following is not used, because it would carry the request's
+    /// headers to whatever host the chain names (it strips `Authorization` and `Cookie` only).
     async fn send_following(
         &self,
         method: &Method,
@@ -842,7 +964,6 @@ impl Client {
         extra: &[(String, String)],
         mut payload: Option<&mut Payload>,
         timeout: Option<Duration>,
-        cookie: &str,
     ) -> Result<reqwest::Response, Error> {
         let limit = match self.redirect {
             Redirect::None => 0,
@@ -864,10 +985,14 @@ impl Client {
                 one_body(None)
             };
             let response = self
-                .build(&method, &target, extra_for_hop, attempt, timeout, cookie)?
+                .build(&method, &target, extra_for_hop, attempt, timeout)?
                 .send()
                 .await
                 .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
+            // Every answer may set cookies — a redirect on the way to the API as much as the
+            // last one — and they are kept before the next hop is built, so a hop that
+            // follows a `Set-Cookie` sends it back.
+            self.store_cookies(&target, response.headers());
             let status = response.status().as_u16();
             let Some((to, next_method, same_body)) =
                 self.redirect_to(status, response.headers(), &target, &method)
@@ -907,7 +1032,6 @@ impl Client {
         extra: &[(String, String)],
         attempt: Attempt,
         timeout: Option<Duration>,
-        cookie: &str,
     ) -> Result<reqwest::RequestBuilder, Error> {
         let target = reqwest::Url::parse(url)
             .map_err(|e| Error::Url(format!("the request for {url} could not be built: {e}")))?;
@@ -915,23 +1039,24 @@ impl Client {
         // What the client is (not who the caller is) goes everywhere, whatever the host.
         header(&mut headers, "User-Agent", self.user_agent.as_str(), url)?;
         header(&mut headers, "Accept", "application/json", url)?;
-        // The cookie and the headers are credentials: they go to the API only, never to
-        // another origin a full URL points at (an upload target, say), and never over a
-        // downgraded scheme. `any_host` widens that for the builder headers alone — a scrape
-        // client names ~90 hosts with one `User-Agent` — and never for the cookie, which is a
-        // session of the base URL.
-        let ours = same_origin(url, &self.base_url);
-        if ours || self.any_host {
-            for (name, value) in self.headers.iter().chain(extra) {
-                header(&mut headers, name, value, url)?;
-            }
-        } else {
-            for (name, value) in extra {
-                header(&mut headers, name, value, url)?;
+        // A builder header goes to the URLs its patterns name, and one without a pattern (from
+        // `header(..)`) to the origin of the base URL only: it is a credential, and never
+        // travels to another host or over a downgraded scheme by itself. `header_for(["*"], ..)`
+        // is how a header is meant for every host.
+        for scope in &self.headers {
+            if scope.applies_to(&target, &self.base_url) {
+                header(&mut headers, &scope.name, &scope.value, url)?;
             }
         }
-        if ours && !cookie.is_empty() {
-            header(&mut headers, "Cookie", cookie, url)?;
+        // The headers of the one request belong to the URL the caller named; `send_following`
+        // drops them on a hop to another origin.
+        for (name, value) in extra {
+            header(&mut headers, name, value, url)?;
+        }
+        // The session cookie (base origin only) and the cookies the API set, which know their
+        // own hosts and paths.
+        if let Some(cookie) = self.cookie_header(&target) {
+            header(&mut headers, "Cookie", &cookie, url)?;
         }
         if let Some(content_type) = attempt.content_type {
             header(&mut headers, "Content-Type", content_type, url)?;
@@ -955,13 +1080,12 @@ pub struct ClientBuilder {
     base_url: String,
     user_agent: String,
     cookie: Option<String>,
-    headers: Vec<(String, String)>,
+    headers: Vec<HeaderScope>,
     rules: Rules,
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
     proxy: Option<String>,
     redirect: Redirect,
-    any_host: bool,
     clock: Arc<dyn Clock>,
     notifier: Arc<Notifier>,
     unauthorized: Unauthorized,
@@ -980,7 +1104,6 @@ impl Default for ClientBuilder {
             read_timeout: Some(DEFAULT_READ_TIMEOUT),
             proxy: None,
             redirect: Redirect::None,
-            any_host: false,
             clock: Arc::new(SystemClock),
             notifier: Arc::new(|message: &str| eprintln!("{message}")),
             unauthorized: Unauthorized::default(),
@@ -1006,17 +1129,78 @@ impl ClientBuilder {
     }
 
     /// The cookie every request to the API carries (`auth=...`).
+    ///
+    /// It is a session of the base URL: it goes to the origin of the base URL only, never to
+    /// another host, whatever the [`header_for`](Self::header_for) patterns say. Cookies the
+    /// API sends back are kept apart from it, in the jar of the client
+    /// ([`Client::cookies`]), which knows the host and path of each one.
     #[must_use]
     pub fn cookie(mut self, cookie: impl Into<String>) -> Self {
         self.cookie = Some(cookie.into());
         self
     }
 
-    /// Adds a header every request carries (`X-Client-Version`, ...).
+    /// Adds a header every request to the origin of the base URL carries
+    /// (`X-Client-Version`, ...).
+    ///
+    /// It is the unscoped form: another host gets nothing from it. For a header that goes
+    /// where URL patterns say — every host, one API, one part of one API — use
+    /// [`header_for`](Self::header_for).
     #[must_use]
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
+        self.headers.push(HeaderScope {
+            patterns: Vec::new(),
+            name: name.into(),
+            value: value.into(),
+        });
         self
+    }
+
+    /// Adds a header and the URLs it is for: `patterns` are [`Rules`]-style URL patterns, `"*"`
+    /// standing for any run of characters over the whole URL (`"*"` alone is every URL).
+    ///
+    /// It is how a client of many hosts says what it is: `header_for(["*"], "User-Agent",
+    /// "my-scraper/1.0")` sends one `User-Agent` everywhere, and
+    /// `header_for(["https://a.example/*"], "X-Key", "...")` sends a key to one API only.
+    /// Several patterns are one header's worth: a URL any of them names gets it.
+    ///
+    /// The cookie of [`cookie`](Self::cookie) is not widened with it: that one is a session of
+    /// the base URL and only goes to its origin.
+    ///
+    /// ```
+    /// # fn build() -> Result<(), reqwest_toolkit::Error> {
+    /// let client = reqwest_toolkit::Client::builder()
+    ///     .base_url("https://api.example.test")
+    ///     // every host the client talks to hears the same name
+    ///     .header_for(["*"], "User-Agent", "my-scraper/1.0")?
+    ///     // … but this key is only for one of them
+    ///     .header_for(["https://a.example/*"], "X-Api-Key", "...")?
+    ///     .build();
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Pattern`] when a pattern is empty or only spaces, or when the list is empty (a
+    /// header for no URL at all), and [`Error::PatternInvalid`] when a pattern is not a URL
+    /// pattern.
+    pub fn header_for<I, S>(
+        mut self,
+        patterns: I,
+        name: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<Self, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let patterns = read_scopes(patterns)?;
+        self.headers.push(HeaderScope {
+            patterns,
+            name: name.into(),
+            value: value.into(),
+        });
+        Ok(self)
     }
 
     /// The proxy every request of this client goes through (`http://127.0.0.1:8080`, ...).
@@ -1047,27 +1231,15 @@ impl ClientBuilder {
     ///
     /// With [`Redirect::Follow`] the answer is the one at the end of the chain, and
     /// [`Response::url`] says which URL answered. The hops are sent by the client itself, hop
-    /// by hop, so the rule of the client still holds on every one of them: the cookie and the
-    /// builder headers are only sent to the origin of the base URL
-    /// (or, for the builder headers alone, everywhere with [`any_host`](Self::any_host)). A
-    /// chain that crosses hosts therefore leaves them behind — reqwest's own following is not
-    /// used, since it would carry the request's other headers to the next host.
+    /// by hop, so the rule of the client still holds on every one of them: the session cookie
+    /// and an unscoped builder header are only sent to the origin of the base URL, and a
+    /// header scoped by [`header_for`](Self::header_for) only where its patterns say. A chain
+    /// that crosses hosts therefore leaves them behind — reqwest's own following is not used,
+    /// since it would carry the request's other headers to the next host. The cookies of the
+    /// jar follow their own hosts across the chain, as in a browser.
     #[must_use]
     pub fn redirect(mut self, redirect: Redirect) -> Self {
         self.redirect = redirect;
-        self
-    }
-
-    /// Whether the builder headers (`User-Agent` and the ones from [`header`](Self::header))
-    /// are sent to **every** host a full URL names (default `false`: only the origin of the
-    /// base URL gets them, like the cookie).
-    ///
-    /// It is for a client of many hosts — a scrape client that talks to ~90 sites with one
-    /// `User-Agent` — where one client per host would be waste. The **cookie is not widened**:
-    /// it is the session of the base URL and only ever goes to its origin.
-    #[must_use]
-    pub fn any_host(mut self, any_host: bool) -> Self {
-        self.any_host = any_host;
         self
     }
 
@@ -1208,11 +1380,11 @@ impl ClientBuilder {
             http,
             cookie: Mutex::new(self.cookie.filter(|c| !c.is_empty())),
             headers: self.headers,
+            cookies: Mutex::new(CookieJar::default()),
             rules: self.rules,
             last_request: Mutex::new(None),
             clock: self.clock,
             redirect: self.redirect,
-            any_host: self.any_host,
             unauthorized: self.unauthorized,
             hook: self.hook,
             notifier: self.notifier,

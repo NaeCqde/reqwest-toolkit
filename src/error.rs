@@ -48,9 +48,13 @@ pub enum Error {
     Url(String),
     /// A body could not be made (JSON serialization) or read (JSON parsing of the answer).
     Body(String),
-    /// A pattern given to [`on_unauthorized_for`](crate::Client::on_unauthorized_for) names
-    /// nothing (it is empty or only spaces), so the hook it was for would never run.
+    /// A pattern given to [`on_unauthorized_for`](crate::Client::on_unauthorized_for) or to
+    /// [`header_for`](crate::ClientBuilder::header_for) names nothing (it is empty or only
+    /// spaces, or the list it was in is empty), so what it scoped would never apply.
     Pattern(String),
+    /// A pattern given to [`header_for`](crate::ClientBuilder::header_for) is not a URL
+    /// pattern.
+    PatternInvalid(PatternError),
 }
 
 impl Error {
@@ -97,8 +101,9 @@ impl fmt::Display for Error {
             Self::Body(message) => f.write_str(message),
             Self::Pattern(pattern) => write!(
                 f,
-                "the unauthorized pattern {pattern:?} names no URL: write \"*\" for every URL"
+                "the URL pattern {pattern:?} names no URL: write \"*\" for every URL"
             ),
+            Self::PatternInvalid(error) => error.fmt(f),
         }
     }
 }
@@ -106,7 +111,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// A URL pattern that could not be read.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatternError {
     pub(crate) pattern: String,
     pub(crate) reason: String,

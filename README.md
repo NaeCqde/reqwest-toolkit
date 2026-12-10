@@ -23,8 +23,10 @@ async fn main() -> Result<(), Error> {
 |---|---|---|
 | ベース URL | なし(無いと相対パスは送れない) | `ClientBuilder::base_url` |
 | `User-Agent` | `reqwest-toolkit/<version>` | `ClientBuilder::user_agent` |
-| `Cookie` | なし | `ClientBuilder::cookie`、`Client::set_cookie` / `clear_cookie` |
-| 毎回付けるヘッダ | なし | `ClientBuilder::header`、`Client::set_header` |
+| `Cookie` | なし(呼び出し元が渡すセッション Cookie) | `ClientBuilder::cookie`、`Client::set_cookie` / `clear_cookie` |
+| サーバーが返した Cookie | 保持する(host・path・`Secure`・期限つき) | `Client::cookies` / `clear_cookies` |
+| 毎回付けるヘッダ | なし(ベース URL と同じ origin にだけ) | `ClientBuilder::header`、`Client::set_header` |
+| ホストごとのヘッダ | なし | `ClientBuilder::header_for(パターン, 名前, 値)` |
 | 接続 / 読み取りのタイムアウト | 30 秒 / 60 秒 | `connect_timeout` / `read_timeout`(どちらも `None` で無効) |
 | 429(レート制限) | 待たない(その場で `Error::Api(429)`)。`rate_limit_wait` を入れると `Retry-After`(余裕 `retry_after_margin`、上限 `retry_after_max`)または `rate_limit_wait` を待ち、`rate_limit_tries` 回まで | `RetryPolicy::{rate_limit_wait, rate_limit_tries, retry_after_margin, retry_after_max}` |
 | 5xx・通信の失敗 | 間隔ゼロで 3 回まで(待たずに送り直す)。`base_delay` を入れるとそこから指数バックオフ | `RetryPolicy::{max_attempts, base_delay, max_delay, jitter}` |
@@ -34,10 +36,10 @@ async fn main() -> Result<(), Error> {
 | 待ちの通知 | `eprintln!` | `ClientBuilder::notifier` |
 | プロキシ | なし(feature `system-proxy` が OS と環境変数のプロキシを読む) | `ClientBuilder::proxy` / `proxy_opt` |
 | リダイレクト | 追わない(3xx は `Error::Api`) | `ClientBuilder::redirect(Redirect::Follow { limit })` |
-| 別ホストへのヘッダ | 送らない(ベース URL と同じ origin にだけ) | `ClientBuilder::any_host(true)` |
 
 - リダイレクトは既定では追いません(`Cookie` とヘッダが別ホストへ移らないように)。3xx は `Error::Api` です。`Redirect::Follow { limit }` を入れたときだけ追い、答えは最後の 1 つ、`Response::url()` がその URL です
-- `Cookie` とヘッダは**ベース URL と同一 origin** にだけ送ります(`same_origin`: スキーム・ホスト・ポート)。`any_host(true)` はそのうち**ビルダーのヘッダ**(`User-Agent` と `header(..)` の分)だけを全ホストへ広げ、`Cookie` は広げません
+- 呼び出し元の `Cookie` と、`header(..)` で付けたヘッダは**ベース URL と同一 origin** にだけ送ります(`same_origin`: スキーム・ホスト・ポート)。`User-Agent` だけは既定で全ホストへ乗ります(下の表)
+- **サーバーが返した Cookie**(`Set-Cookie`)は、その応答が何であれ(2xx、429、途中のリダイレクト)クライアントが保持し、合う URL にだけ送り返します。ホスト・`Path`・`Secure`・`Expires`/`Max-Age` を見て、`Domain` が無ければ host-only、IP アドレスのホストは完全一致だけ(`Domain=0.0.1` が `10.0.0.1` に渡ることはありません)、`__Host-`/`__Secure-` の約束は破りません。`Expires` は RFC 6265 の 1601–9999 年だけを読みます。保持しているのは `Client::cookies()`、捨てるのは `Client::clear_cookies()` です(ディスクには書きません)
 - 待ちはすべて `Clock` を通すので、テストは実時間を待たずにリトライ・429・間隔を確かめられます(`tests/http.rs` は `TcpListener` 相手にそれをやっています)
 - 401 が同時に何本も来ても、**ログインは 1 回**です。最初のリクエストがフックを実行し、その間に 401 になったリクエストは待って、新しい Cookie で送り直します(`generation` で判定)。フックが失敗した場合、そのエラーはフックを実行したリクエストの呼び出し元に返り、待っていたリクエストは順にフックを試します
 
@@ -135,27 +137,31 @@ let client = reqwest_toolkit::Client::builder()
 - どのパターンにも当たらない URL は、間隔の記録にも残りません(自由な URL を 1 回送っても、待つ側の間隔を押し広げない)
 - どこにも当たらない URL でも、5xx の再送は既定の方針(待ち時間 0、3 回)で行います
 
-## リダイレクト・プロキシ・別ホスト
+## リダイレクト・プロキシ・ヘッダの範囲
 
-1 つの API を叩くだけなら要りませんが、同じクレートでスクレイプのような「多数のホストへ 1 つの `User-Agent` で行く」クライアントを書くときのための 3 つのスイッチです。
+1 つの API を叩くだけなら要りませんが、同じクレートでスクレイプのような「多数のホストへ 1 つの `User-Agent` で行く」クライアントを書くときのための仕組みです。
 
 ```rust
 use reqwest_toolkit::{Client, Redirect};
 
 let client = Client::builder()
     .base_url("https://api.example.test")
-    .user_agent("my-scraper/1.0")
-    .header("X-Client-Version", "7")
-    .any_host(true)                       // ビルダーのヘッダは全ホストへ(Cookie は違う)
+    .user_agent("my-scraper/1.0")          // 既定で全ホストへ(`*` と同じ)
+    .header("X-Client-Version", "7")       // これは base_url の origin にだけ
+    .header_for(["*"], "Accept-Language", "ja")
+    .expect("a pattern")                   // 全ホストへ
+    .header_for(["https://a.example.test/*"], "X-Api-Key", "...")
+    .expect("a pattern")                   // a.example.test にだけ
     .redirect(Redirect::Follow { limit: 5 })
-    .proxy("http://127.0.0.1:8080")       // すべてのリクエストがこのプロキシを通る
-    .cookie("auth=...")                   // これは base_url の origin にだけ乗る
+    .proxy("http://127.0.0.1:8080")        // すべてのリクエストがこのプロキシを通る
+    .cookie("auth=...")                    // これは base_url の origin にだけ乗る
     .build();
 ```
 
-- **`any_host(true)`** — `User-Agent` と `header(..)` のヘッダを、フル URL が指すどのホストにも付けます(既定は `false`: ベース URL と同じ origin にだけ)。`Cookie` はこの対象外で、常にベース URL の origin にだけ乗ります
+- **`header_for(パターン, 名前, 値)`** — ヘッダを URL のパターンで範囲分けします。パターンは `Rules` と同じ書き方(`*` がワイルドカード、`urlpattern`)で、`["*"]` が「どのホストにも」、`["https://a.example.test/*"]` が「その API にだけ」です。どのパターンにも当たらない URL には付きません。パターンが空文字・空のリスト・URL のパターンとして読めないときは `build()` ではなくその場で `Error::Pattern` / `Error::PatternInvalid` を返します
+  - `header(..)`(パターンなし)は今まで通りベース URL と同じ origin にだけ乗ります。`User-Agent` の既定は全ホストへ乗ります(スクレイプ側がそれを前提にしているため、`["*"]` で入れたのと同じ扱い)
 - **`Redirect::Follow { limit }`** — `limit` 回までリダイレクトを追い、最後の応答を返します(`Response::url()` が最後の URL、`Response::status` はその応答のもの)。超過は `Error::Transport`(`redirected ... times`)。既定は `Redirect::None` で、3xx は `Error::Api` です
-  - 各ホップはクライアント自身が組み直すので、**別ホストへ渡るときは `Cookie` もビルダーのヘッダも、そのリクエストだけの `Request::header(..)` も付きません**(reqwest の追従は `Authorization` と `Cookie` しか落とさず、こちらのヘッダは次のホストへ運んでしまうため使っていません)
+  - 各ホップはクライアント自身が組み直すので、**別ホストへ渡るときは `Cookie` もビルダーのヘッダも、そのリクエストだけの `Request::header(..)` も付きません**(reqwest の追従は `Authorization` と `Cookie` しか落とさず、こちらのヘッダは次のホストへ運んでしまうため使っていません)。ただし**サーバーが返した Cookie** は保持され、そのホストに合えば次のホップで送ります(ブラウザと同じ)
   - `303`(と `POST` に答えた `301`/`302`)は `GET` になり、本文は捨てます。`307`/`308` はメソッドと本文をそのまま送ります。本文がストリーム(`body_stream`)のときは作り直せないので `307`/`308` は追わず、その応答を結果にします
 - **`proxy(..)` / `proxy_opt(..)`** — `reqwest::Proxy::all` でクライアントの全リクエストを通します(`system-proxy` が読む OS・環境変数のプロキシは使われなくなります)。`proxy_opt(None)` は何もしません。URL として読めないプロキシで `build()` は**パニックしません**: プロキシ無しで動き、そのことを notifier に言います(プロキシの URL 自体は、認証情報を含みうるので通知に載せません)
 
@@ -177,7 +183,7 @@ reqwest の残りの機能は、名前をそのまま使って選べます(`defa
 |---|---|
 | `stream` | `Request::send_stream()` で応答の本文を逐次読む(`StreamResponse::chunk`。受け取った分だけメモリに載る)と、`Request::body_stream()` で要求の本文を逐次送る |
 | `multipart` | `Request::multipart` |
-| `cookies` | reqwest 自身のクッキー保管庫(このクレートは `Cookie` ヘッダを自前で付けるので不要) |
+| `cookies` | reqwest 自身のクッキー保管庫(このクレートは `Set-Cookie` を自前で読み、`Cookie` ヘッダも自前で付けるので不要) |
 | `json` | `Request::json`(このクレートは自前で `serde_json` を使うので不要) |
 | `socks` | SOCKS プロキシ |
 | `system-proxy` | 環境変数と OS のプロキシ設定を読む |

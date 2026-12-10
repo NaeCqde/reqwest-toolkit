@@ -135,6 +135,13 @@ impl Server {
         self.base_url.clone()
     }
 
+    /// The same socket, named `localhost` instead of `127.0.0.1`: for a cookie the two are
+    /// different hosts (so a host-only cookie must not travel between them), while both
+    /// connections land in this listener.
+    fn loopback_url(&self) -> String {
+        self.base_url.replacen("127.0.0.1", "localhost", 1)
+    }
+
     /// Scripts the next answer.
     fn reply(&self, reply: Reply) {
         self.replies.lock().unwrap().push(reply);
@@ -1462,17 +1469,18 @@ async fn a_streamed_body_still_waits_the_interval() {
 }
 
 #[tokio::test]
-async fn the_builder_headers_reach_another_host_only_with_any_host() {
+async fn a_header_scoped_to_every_url_reaches_another_host() {
     let clock = FakeClock::new();
     let api = Server::start(Arc::clone(&clock));
     let other = Server::start(Arc::clone(&clock));
     let elsewhere = format!("{}/x", other.base_url());
 
-    // A full URL to another host: it is sent, but with none of the client's headers.
     let client = Client::builder()
         .base_url(api.base_url())
         .user_agent("scrape/1.0")
-        .header("X-Client-Version", "7")
+        .header("X-Unscoped", "1")
+        .header_for(["*"], "X-Scoped", "2")
+        .expect("\"*\" is every URL")
         .quiet()
         .clock(Arc::clone(&clock))
         .build();
@@ -1483,9 +1491,14 @@ async fn the_builder_headers_reach_another_host_only_with_any_host() {
         .expect("the other host answers");
     let hit = other.hits().remove(0);
     assert_eq!(
-        hit.header("x-client-version"),
+        hit.header("x-scoped"),
+        Some("2"),
+        "a header scoped to `*` goes to every host"
+    );
+    assert_eq!(
+        hit.header("x-unscoped"),
         None,
-        "another host gets no builder header"
+        "a header without a pattern is the base origin's"
     );
     assert_eq!(
         hit.header("user-agent"),
@@ -1493,36 +1506,23 @@ async fn the_builder_headers_reach_another_host_only_with_any_host() {
         "the user agent says what the client is, so it goes everywhere"
     );
 
-    // `any_host` widens that to the builder headers, for this host and every other.
-    let client = Client::builder()
-        .base_url(api.base_url())
-        .user_agent("scrape/1.0")
-        .header("X-Client-Version", "7")
-        .any_host(true)
-        .quiet()
-        .clock(Arc::clone(&clock))
-        .build();
-    client
-        .get(elsewhere)
-        .send()
-        .await
-        .expect("the other host answers");
-    let hit = other.hits().remove(1);
-    assert_eq!(hit.header("x-client-version"), Some("7"));
-    assert_eq!(hit.header("user-agent"), Some("scrape/1.0"));
+    // The origin of the base URL gets both of them.
+    client.get("/x").send().await.expect("the API answers");
+    let hit = api.hits().remove(0);
+    assert_eq!(hit.header("x-scoped"), Some("2"));
+    assert_eq!(hit.header("x-unscoped"), Some("1"));
 }
 
 #[tokio::test]
-async fn the_cookie_never_reaches_another_host_even_with_any_host() {
+async fn a_header_scoped_to_one_host_does_not_reach_another() {
     let clock = FakeClock::new();
     let api = Server::start(Arc::clone(&clock));
     let other = Server::start(Arc::clone(&clock));
 
     let client = Client::builder()
         .base_url(api.base_url())
-        .cookie("auth=secret")
-        .header("X-Client-Version", "7")
-        .any_host(true)
+        .header_for([format!("{}/*", api.base_url())], "X-Api-Key", "secret")
+        .expect("a pattern")
         .quiet()
         .clock(Arc::clone(&clock))
         .build();
@@ -1531,19 +1531,233 @@ async fn the_cookie_never_reaches_another_host_even_with_any_host() {
         .send()
         .await
         .expect("the other host answers");
-    let hit = other.hits().remove(0);
-    assert_eq!(hit.header("cookie"), None, "the session is the API's only");
     assert_eq!(
-        hit.header("x-client-version"),
-        Some("7"),
-        "the headers are what any_host widens, not the cookie"
+        other.hits().remove(0).header("x-api-key"),
+        None,
+        "a header scoped to the API names the API alone"
     );
 
-    // The API itself still gets the cookie.
     client.get("/x").send().await.expect("the API answers");
-    let hit = api.hits().remove(0);
-    assert_eq!(hit.header("cookie"), Some("auth=secret"));
-    assert_eq!(hit.header("x-client-version"), Some("7"));
+    assert_eq!(api.hits().remove(0).header("x-api-key"), Some("secret"));
+}
+
+#[tokio::test]
+async fn a_pattern_that_names_nothing_is_refused_by_the_builder() {
+    let error = Client::builder()
+        .header_for([""] as [&str; 1], "X-Scoped", "2")
+        .err()
+        .expect("an empty pattern names no URL");
+    assert!(matches!(error, Error::Pattern(pattern) if pattern.is_empty()));
+    // A list with no pattern at all scopes the header to nothing, which is not what was meant.
+    assert!(Client::builder()
+        .header_for(std::iter::empty::<&str>(), "X-Scoped", "2")
+        .is_err());
+    // A pattern that is not a URL pattern says so.
+    let error = Client::builder()
+        .header_for(["example.test"], "X-Scoped", "2")
+        .err()
+        .expect("a bare host is not a URL pattern");
+    assert!(matches!(error, Error::PatternInvalid(_)));
+}
+
+#[tokio::test]
+async fn a_set_cookie_is_sent_back_to_the_host_that_set_it() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(200).header("Set-Cookie", "visited=1; Path=/"));
+    server.reply(Reply::new(200));
+
+    let client = client(&server, Arc::clone(&clock));
+    client.get("/login").send().await.expect("a 200");
+    assert_eq!(
+        server.hits()[0].header("cookie"),
+        None,
+        "nothing is sent before the server sets it"
+    );
+    let held = client.cookies();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].name(), "visited");
+    assert_eq!(held[0].value(), "1");
+
+    client.get("/users/me").send().await.expect("a 200");
+    assert_eq!(
+        server.hits()[1].header("cookie"),
+        Some("visited=1"),
+        "the cookie of the answer comes back with the next request"
+    );
+
+    // The jar can be emptied, and the next request is anonymous again.
+    client.clear_cookies();
+    assert!(client.cookies().is_empty());
+    client.get("/x").send().await.expect("a 200");
+    assert_eq!(server.hits()[2].header("cookie"), None);
+}
+
+#[tokio::test]
+async fn a_host_only_cookie_is_not_sent_to_another_host() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(200).header("Set-Cookie", "session=1; Path=/"));
+    server.reply(Reply::new(200));
+
+    let client = client(&server, Arc::clone(&clock));
+    client.get("/login").send().await.expect("a 200");
+    // The same listener, named by another host: a cookie without `Domain` is host-only.
+    client
+        .get(format!("{}/x", server.loopback_url()))
+        .send()
+        .await
+        .expect("the server answers");
+    assert_eq!(
+        server.hits()[1].header("cookie"),
+        None,
+        "no Domain attribute: the host that set it and nobody else"
+    );
+    // The host that set it still gets it.
+    client.get("/x").send().await.expect("a 200");
+    assert_eq!(server.hits()[2].header("cookie"), Some("session=1"));
+}
+
+#[tokio::test]
+async fn a_secure_cookie_is_not_sent_over_http() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(200).header("Set-Cookie", "session=1; Secure; Path=/"));
+    server.reply(Reply::new(200));
+
+    let client = client(&server, Arc::clone(&clock));
+    client.get("/login").send().await.expect("a 200");
+    assert_eq!(client.cookies().len(), 1, "the cookie is kept");
+    assert!(client.cookies()[0].is_secure());
+
+    // The test server speaks http, so the Secure cookie never goes out.
+    client.get("/x").send().await.expect("a 200");
+    assert_eq!(server.hits()[1].header("cookie"), None);
+}
+
+#[tokio::test]
+async fn an_expired_cookie_is_not_sent() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    // A cookie that was already gone when it arrived.
+    server.reply(Reply::new(200).header(
+        "Set-Cookie",
+        "old=1; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Path=/",
+    ));
+    // One that has an hour left.
+    server.reply(Reply::new(200).header("Set-Cookie", "keep=1; Max-Age=3600; Path=/"));
+    server.reply(Reply::new(200));
+    // And one the server takes back.
+    server.reply(Reply::new(200).header("Set-Cookie", "keep=1; Max-Age=0; Path=/"));
+    server.reply(Reply::new(200));
+
+    let client = client(&server, Arc::clone(&clock));
+    client.get("/a").send().await.expect("a 200");
+    assert!(client.cookies().is_empty(), "an expired cookie is not kept");
+
+    client.get("/b").send().await.expect("a 200");
+    assert_eq!(client.cookies().len(), 1);
+    client.get("/c").send().await.expect("a 200");
+    assert_eq!(server.hits()[2].header("cookie"), Some("keep=1"));
+
+    client.get("/d").send().await.expect("a 200");
+    assert!(
+        client.cookies().is_empty(),
+        "Max-Age=0 deletes the cookie it names"
+    );
+    client.get("/e").send().await.expect("a 200");
+    assert_eq!(server.hits()[4].header("cookie"), None);
+}
+
+#[tokio::test]
+async fn the_callers_cookie_only_goes_to_the_base_origin() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .cookie("auth=secret")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get(format!("{}/x", other.base_url()))
+        .send()
+        .await
+        .expect("the other host answers");
+    assert_eq!(
+        other.hits().remove(0).header("cookie"),
+        None,
+        "the session is the API's only"
+    );
+
+    // The API itself still gets the cookie, even from another host name of its own origin
+    // is not the point: the origin is scheme, host and port.
+    client.get("/x").send().await.expect("the API answers");
+    assert_eq!(api.hits().remove(0).header("cookie"), Some("auth=secret"));
+
+    // A new session replaces the old one; the jar is not part of it.
+    client.set_cookie("auth=other");
+    client.get("/x").send().await.expect("the API answers");
+    assert_eq!(api.hits()[1].header("cookie"), Some("auth=other"));
+}
+
+#[tokio::test]
+async fn the_session_cookie_and_the_jar_are_one_header() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(Reply::new(200).header("Set-Cookie", "visited=1; Path=/"));
+    server.reply(Reply::new(200));
+
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .cookie("auth=secret")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client.get("/login").send().await.expect("a 200");
+    assert_eq!(server.hits()[0].header("cookie"), Some("auth=secret"));
+
+    client.get("/users/me").send().await.expect("a 200");
+    assert_eq!(
+        server.hits()[1].header("cookie"),
+        Some("auth=secret; visited=1"),
+        "one Cookie header, the session first"
+    );
+}
+
+#[tokio::test]
+async fn a_cookie_set_on_a_redirect_is_sent_on_the_next_hop() {
+    let clock = FakeClock::new();
+    let server = Server::start(Arc::clone(&clock));
+    server.reply(
+        Reply::new(302)
+            .header("Location", "/next")
+            .header("Set-Cookie", "step=1; Path=/"),
+    );
+    server.reply(Reply::new(200));
+
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .redirect(Redirect::Follow { limit: 5 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let response = client
+        .get("/start")
+        .send()
+        .await
+        .expect("the chain ends on a 200");
+    assert_eq!(response.url(), format!("{}/next", server.base_url()));
+    let hits = server.hits();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].header("cookie"), None);
+    assert_eq!(
+        hits[1].header("cookie"),
+        Some("step=1"),
+        "a cookie set by a redirect is kept before the next hop is built"
+    );
 }
 
 #[tokio::test]
