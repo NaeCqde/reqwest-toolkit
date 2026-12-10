@@ -32,9 +32,12 @@ async fn main() -> Result<(), Error> {
 | リクエストの間隔 | 無効 | `Waits` の `interval`(`RequestInterval::new`)。`ClientBuilder::rules` / `Client::rules_mut` で規則ごとに決めます |
 | 待ち時間の計測 | 実時間 | `ClientBuilder::clock`(テスト用の時計に差し替えられる) |
 | 待ちの通知 | `eprintln!` | `ClientBuilder::notifier` |
+| プロキシ | なし(feature `system-proxy` が OS と環境変数のプロキシを読む) | `ClientBuilder::proxy` / `proxy_opt` |
+| リダイレクト | 追わない(3xx は `Error::Api`) | `ClientBuilder::redirect(Redirect::Follow { limit })` |
+| 別ホストへのヘッダ | 送らない(ベース URL と同じ origin にだけ) | `ClientBuilder::any_host(true)` |
 
-- リダイレクトは追いません(`Cookie` とヘッダが別ホストへ移らないように)。3xx は `Error::Api` です
-- `Cookie` とヘッダは**ベース URL と同一 origin** にだけ送ります(`same_origin`: スキーム・ホスト・ポート)
+- リダイレクトは既定では追いません(`Cookie` とヘッダが別ホストへ移らないように)。3xx は `Error::Api` です。`Redirect::Follow { limit }` を入れたときだけ追い、答えは最後の 1 つ、`Response::url()` がその URL です
+- `Cookie` とヘッダは**ベース URL と同一 origin** にだけ送ります(`same_origin`: スキーム・ホスト・ポート)。`any_host(true)` はそのうち**ビルダーのヘッダ**(`User-Agent` と `header(..)` の分)だけを全ホストへ広げ、`Cookie` は広げません
 - 待ちはすべて `Clock` を通すので、テストは実時間を待たずにリトライ・429・間隔を確かめられます(`tests/http.rs` は `TcpListener` 相手にそれをやっています)
 - 401 が同時に何本も来ても、**ログインは 1 回**です。最初のリクエストがフックを実行し、その間に 401 になったリクエストは待って、新しい Cookie で送り直します(`generation` で判定)。フックが失敗した場合、そのエラーはフックを実行したリクエストの呼び出し元に返り、待っていたリクエストは順にフックを試します
 
@@ -132,6 +135,30 @@ let client = reqwest_toolkit::Client::builder()
 - どのパターンにも当たらない URL は、間隔の記録にも残りません(自由な URL を 1 回送っても、待つ側の間隔を押し広げない)
 - どこにも当たらない URL でも、5xx の再送は既定の方針(待ち時間 0、3 回)で行います
 
+## リダイレクト・プロキシ・別ホスト
+
+1 つの API を叩くだけなら要りませんが、同じクレートでスクレイプのような「多数のホストへ 1 つの `User-Agent` で行く」クライアントを書くときのための 3 つのスイッチです。
+
+```rust
+use reqwest_toolkit::{Client, Redirect};
+
+let client = Client::builder()
+    .base_url("https://api.example.test")
+    .user_agent("my-scraper/1.0")
+    .header("X-Client-Version", "7")
+    .any_host(true)                       // ビルダーのヘッダは全ホストへ(Cookie は違う)
+    .redirect(Redirect::Follow { limit: 5 })
+    .proxy("http://127.0.0.1:8080")       // すべてのリクエストがこのプロキシを通る
+    .cookie("auth=...")                   // これは base_url の origin にだけ乗る
+    .build();
+```
+
+- **`any_host(true)`** — `User-Agent` と `header(..)` のヘッダを、フル URL が指すどのホストにも付けます(既定は `false`: ベース URL と同じ origin にだけ)。`Cookie` はこの対象外で、常にベース URL の origin にだけ乗ります
+- **`Redirect::Follow { limit }`** — `limit` 回までリダイレクトを追い、最後の応答を返します(`Response::url()` が最後の URL、`Response::status` はその応答のもの)。超過は `Error::Transport`(`redirected ... times`)。既定は `Redirect::None` で、3xx は `Error::Api` です
+  - 各ホップはクライアント自身が組み直すので、**別ホストへ渡るときは `Cookie` もビルダーのヘッダも付きません**(reqwest の追従は `Authorization` と `Cookie` しか落とさず、こちらのヘッダは次のホストへ運んでしまうため使っていません)
+  - `303`(と `POST` に答えた `301`/`302`)は `GET` になり、本文は捨てます。`307`/`308` はメソッドと本文をそのまま送ります。本文がストリーム(`body_stream`)のときは作り直せないので `307`/`308` は追わず、その応答を結果にします
+- **`proxy(..)` / `proxy_opt(..)`** — `reqwest::Proxy::all` でクライアントの全リクエストを通します(`system-proxy` が読む OS・環境変数のプロキシは使われなくなります)。`proxy_opt(None)` は何もしません。URL として読めないプロキシで `build()` は**パニックしません**: プロキシ無しで動き、そのことを notifier に言います
+
 ## 転送まわり
 
 既定(`default`)で有効なもの:
@@ -208,8 +235,8 @@ client
 ## ビルド
 
 ```sh
-cargo test                                  # 単体 28 件 + 統合 28 件 + doc 3 件
-cargo test --features stream                # 単体 29 件 + 統合 38 件 + doc 4 件
+cargo test                                  # 単体 29 件 + 統合 38 件 + doc 3 件
+cargo test --features stream                # 単体 30 件 + 統合 48 件 + doc 4 件
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features stream -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings

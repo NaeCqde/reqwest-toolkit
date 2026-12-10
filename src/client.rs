@@ -64,6 +64,30 @@ pub enum Unauthorized {
     Caller,
 }
 
+/// What a client does when an answer is a redirect (3xx).
+///
+/// The default is [`Redirect::None`], which is what a client of one API wants: the cookie and
+/// the builder headers then never leave the base URL's origin at all, and a 3xx is an
+/// [`Error::Api`] like any other status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Redirect {
+    /// Follow no redirect; a 3xx is [`Error::Api`].
+    #[default]
+    None,
+    /// Follow the chain, up to `limit` hops, and answer with the last one: [`Response::url`]
+    /// is the URL that finally answered. A chain longer than `limit` is
+    /// [`Error::Transport`].
+    ///
+    /// Every hop is built afresh, so the rule of the client still holds: the cookie is only
+    /// sent to the origin of the base URL, and the builder headers only there (or everywhere
+    /// with [`ClientBuilder::any_host`]). A redirect that crosses hosts therefore leaves
+    /// both behind.
+    Follow {
+        /// How many redirects one request follows before the chain is given up.
+        limit: usize,
+    },
+}
+
 /// A hook and the URLs it is for.
 struct Hook {
     /// The patterns the caller passed to `on_unauthorized_for`, trimmed: each is matched
@@ -165,6 +189,8 @@ pub struct Client {
     rules: Rules,
     last_request: Mutex<Option<Instant>>,
     clock: Arc<dyn Clock>,
+    redirect: Redirect,
+    any_host: bool,
     unauthorized: Unauthorized,
     hook: Option<Hook>,
     notifier: Arc<Notifier>,
@@ -419,6 +445,35 @@ impl Client {
         (self.notifier)(message);
     }
 
+    /// The URL this answer sends the request to next, when this client follows redirects:
+    /// the location (resolved against `from`), the method to send there, and whether the body
+    /// goes again. A `303` — and a `301`/`302` that answered a `POST` — becomes a `GET`
+    /// without a body, as a browser does it; `307`/`308` keep both.
+    fn redirect_to(
+        &self,
+        status: u16,
+        headers: &HeaderMap,
+        from: &str,
+        method: &Method,
+    ) -> Option<(String, Method, bool)> {
+        if self.redirect == Redirect::None {
+            return None;
+        }
+        let location = headers.get(http::header::LOCATION)?.to_str().ok()?;
+        let next = reqwest::Url::parse(from).ok()?.join(location).ok()?;
+        // Only a location that is still HTTP is ours; anything else is no answer to follow.
+        if next.scheme() != "http" && next.scheme() != "https" {
+            return None;
+        }
+        let same_body = matches!(status, 307 | 308);
+        let method = if same_body || *method == Method::HEAD {
+            method.clone()
+        } else {
+            Method::GET
+        };
+        Some((next.to_string(), method, same_body))
+    }
+
     /// Sends the request, waiting and sending it again as the rules for its URL say.
     ///
     /// A body that cannot be made again (a stream, feature `stream`) makes the request
@@ -465,14 +520,15 @@ impl Client {
                 .send_once(&method, url, headers, payload.as_mut(), timeout, &cookie)
                 .await
             {
-                Ok((status, headers, body)) if (200..300).contains(&status) => {
+                Ok((status, headers, body, url)) if (200..300).contains(&status) => {
                     return Ok(Response {
                         status,
+                        url,
                         headers,
                         body,
                     });
                 }
-                Ok((status, headers, body)) => {
+                Ok((status, headers, body, _)) => {
                     // A 429 is waited out: what Retry-After says (with a margin), otherwise the
                     // configured wait. Zero waits means a 429 is an error at once.
                     if status == 429
@@ -730,8 +786,9 @@ impl Client {
         }
     }
 
-    /// One attempt: builds the request afresh (the URL, the headers, the body of this try) and
-    /// reads the whole answer.
+    /// One attempt: builds the request afresh (the URL, the headers, the body of this try),
+    /// follows the redirects this client follows, and reads the whole answer. The last item is
+    /// the URL that answered (the one sent, or the end of the chain).
     async fn send_once(
         &self,
         method: &Method,
@@ -740,12 +797,11 @@ impl Client {
         payload: Option<&mut Payload>,
         timeout: Option<Duration>,
         cookie: &str,
-    ) -> Result<(u16, HeaderMap, Vec<u8>), Error> {
+    ) -> Result<(u16, HeaderMap, Vec<u8>, String), Error> {
         let response = self
-            .build(method, url, extra, one_body(payload), timeout, cookie)?
-            .send()
-            .await
-            .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
+            .send_following(method, url, extra, payload, timeout, cookie)
+            .await?;
+        let final_url = response.url().to_string();
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         let body = response
@@ -753,7 +809,7 @@ impl Client {
             .await
             .map_err(|e| Error::Transport(format!("the answer of {url} broke off: {e}")))?
             .to_vec();
-        Ok((status, headers, body))
+        Ok((status, headers, body, final_url))
     }
 
     /// One attempt whose body is left unread: the caller takes the bytes as they arrive.
@@ -767,10 +823,67 @@ impl Client {
         timeout: Option<Duration>,
         cookie: &str,
     ) -> Result<reqwest::Response, Error> {
-        self.build(method, url, extra, one_body(payload), timeout, cookie)?
-            .send()
+        self.send_following(method, url, extra, payload, timeout, cookie)
             .await
-            .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))
+    }
+
+    /// One attempt, hop by hop: a 3xx is followed (up to [`Redirect::Follow`]'s `limit`) and the
+    /// answer that is not a redirect is returned.
+    ///
+    /// The hops are sent by [`Client::build`] like any other request, so the cookie and the
+    /// headers still only go to the origin of the base URL: reqwest's own redirect following
+    /// is not used, because it would carry the request's headers to whatever host the chain
+    /// names (it strips `Authorization` and `Cookie` only).
+    async fn send_following(
+        &self,
+        method: &Method,
+        url: &str,
+        extra: &[(String, String)],
+        mut payload: Option<&mut Payload>,
+        timeout: Option<Duration>,
+        cookie: &str,
+    ) -> Result<reqwest::Response, Error> {
+        let limit = match self.redirect {
+            Redirect::None => 0,
+            Redirect::Follow { limit } => limit,
+        };
+        let mut method = method.clone();
+        let mut target = url.to_string();
+        let mut hops = 0usize;
+        // A redirect that turns the request into a `GET` drops the body of the caller.
+        let mut keep_body = true;
+        loop {
+            let attempt = if keep_body {
+                one_body(payload.as_deref_mut())
+            } else {
+                one_body(None)
+            };
+            let response = self
+                .build(&method, &target, extra, attempt, timeout, cookie)?
+                .send()
+                .await
+                .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
+            let status = response.status().as_u16();
+            let Some((to, next_method, same_body)) =
+                self.redirect_to(status, response.headers(), &target, &method)
+            else {
+                return Ok(response);
+            };
+            if hops >= limit {
+                return Err(Error::Transport(format!(
+                    "the request to {url} was redirected {limit} times: the next one to {to} was not followed"
+                )));
+            }
+            // A body that cannot be made again (a streamed one) is not sent twice: the
+            // `307`/`308` answer is the answer.
+            if same_body && payload.as_ref().is_some_and(|payload| payload.is_one_shot()) {
+                return Ok(response);
+            }
+            hops += 1;
+            method = next_method;
+            keep_body = same_body;
+            target = to;
+        }
     }
 
     fn build(
@@ -785,23 +898,26 @@ impl Client {
         let target = reqwest::Url::parse(url)
             .map_err(|e| Error::Url(format!("the request for {url} could not be built: {e}")))?;
         let mut headers = HeaderMap::new();
+        // What the client is (not who the caller is) goes everywhere, whatever the host.
         header(&mut headers, "User-Agent", self.user_agent.as_str(), url)?;
         header(&mut headers, "Accept", "application/json", url)?;
         // The cookie and the headers are credentials: they go to the API only, never to
         // another origin a full URL points at (an upload target, say), and never over a
-        // downgraded scheme.
+        // downgraded scheme. `any_host` widens that for the builder headers alone — a scrape
+        // client names ~90 hosts with one `User-Agent` — and never for the cookie, which is a
+        // session of the base URL.
         let ours = same_origin(url, &self.base_url);
-        if ours {
+        if ours || self.any_host {
             for (name, value) in self.headers.iter().chain(extra) {
                 header(&mut headers, name, value, url)?;
-            }
-            if !cookie.is_empty() {
-                header(&mut headers, "Cookie", cookie, url)?;
             }
         } else {
             for (name, value) in extra {
                 header(&mut headers, name, value, url)?;
             }
+        }
+        if ours && !cookie.is_empty() {
+            header(&mut headers, "Cookie", cookie, url)?;
         }
         if let Some(content_type) = attempt.content_type {
             header(&mut headers, "Content-Type", content_type, url)?;
@@ -829,6 +945,9 @@ pub struct ClientBuilder {
     rules: Rules,
     connect_timeout: Option<Duration>,
     read_timeout: Option<Duration>,
+    proxy: Option<String>,
+    redirect: Redirect,
+    any_host: bool,
     clock: Arc<dyn Clock>,
     notifier: Arc<Notifier>,
     unauthorized: Unauthorized,
@@ -845,6 +964,9 @@ impl Default for ClientBuilder {
             rules: Rules::nothing(),
             connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
             read_timeout: Some(DEFAULT_READ_TIMEOUT),
+            proxy: None,
+            redirect: Redirect::None,
+            any_host: false,
             clock: Arc::new(SystemClock),
             notifier: Arc::new(|message: &str| eprintln!("{message}")),
             unauthorized: Unauthorized::default(),
@@ -880,6 +1002,58 @@ impl ClientBuilder {
     #[must_use]
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// The proxy every request of this client goes through (`http://127.0.0.1:8080`, ...).
+    ///
+    /// It is installed with `reqwest::Proxy::all`, so it covers every request of the client,
+    /// whatever the URL and the scheme — the proxies the `system-proxy` feature reads are then
+    /// not used any more.
+    ///
+    /// [`build`](Self::build) does not panic because the URL is unreadable: the client goes
+    /// out without a proxy and the notifier says so (see [`notifier`](Self::notifier)).
+    #[must_use]
+    pub fn proxy(mut self, proxy: impl Into<String>) -> Self {
+        self.proxy = Some(proxy.into());
+        self
+    }
+
+    /// [`proxy`](Self::proxy) for a value that may be missing: `None` sets no proxy.
+    #[must_use]
+    pub fn proxy_opt(mut self, proxy: Option<String>) -> Self {
+        if let Some(proxy) = proxy {
+            self.proxy = Some(proxy);
+        }
+        self
+    }
+
+    /// What the client does with a 3xx answer (default [`Redirect::None`]: nothing, the 3xx is
+    /// an [`Error::Api`]).
+    ///
+    /// With [`Redirect::Follow`] the answer is the one at the end of the chain, and
+    /// [`Response::url`] says which URL answered. The hops are sent by the client itself, hop
+    /// by hop, so the rule of the client still holds on every one of them: the cookie and the
+    /// builder headers are only sent to the origin of the base URL
+    /// (or, for the builder headers alone, everywhere with [`any_host`](Self::any_host)). A
+    /// chain that crosses hosts therefore leaves them behind — reqwest's own following is not
+    /// used, since it would carry the request's other headers to the next host.
+    #[must_use]
+    pub fn redirect(mut self, redirect: Redirect) -> Self {
+        self.redirect = redirect;
+        self
+    }
+
+    /// Whether the builder headers (`User-Agent` and the ones from [`header`](Self::header))
+    /// are sent to **every** host a full URL names (default `false`: only the origin of the
+    /// base URL gets them, like the cookie).
+    ///
+    /// It is for a client of many hosts — a scrape client that talks to ~90 sites with one
+    /// `User-Agent` — where one client per host would be waste. The **cookie is not widened**:
+    /// it is the session of the base URL and only ever goes to its origin.
+    #[must_use]
+    pub fn any_host(mut self, any_host: bool) -> Self {
+        self.any_host = any_host;
         self
     }
 
@@ -988,17 +1162,29 @@ impl ClientBuilder {
     pub fn build(self) -> Client {
         let base_url = self.base_url.trim_end_matches('/').to_string();
         let mut builder = reqwest::Client::builder()
-            // Redirects are not followed: the headers travel with the request, and a
-            // redirect is stripped of `Authorization` and `Cookie` only, so following one to
-            // another host would leak them. A 3xx is an `Error::Api` like any
-            // other status. No status is turned into an error either: that is what
-            // `error_for_status` would do, and the client never calls it.
+            // reqwest follows no redirect for us: `send_following` walks the chain one hop at
+            // a time, so each hop can be built with the rule that the cookie and the headers
+            // only go to the origin of the base URL. reqwest's own following strips
+            // `Authorization` and `Cookie` on a change of host, but nothing else. A 3xx that
+            // is not followed is an `Error::Api` like any other status: no status is turned
+            // into an error here either — that is what `error_for_status` would do, and the
+            // client never calls it.
             .redirect(reqwest::redirect::Policy::none());
         if let Some(timeout) = self.connect_timeout {
             builder = builder.connect_timeout(timeout);
         }
         if let Some(timeout) = self.read_timeout {
             builder = builder.read_timeout(timeout);
+        }
+        if let Some(proxy) = &self.proxy {
+            match reqwest::Proxy::all(proxy) {
+                Ok(proxy) => builder = builder.proxy(proxy),
+                // A proxy that is not a URL is told, not a panic: `build` has no `Result` to
+                // report it in, and a client without a proxy still works.
+                Err(error) => (self.notifier)(&format!(
+                    "the proxy {proxy:?} could not be read ({error}): the client goes out without a proxy"
+                )),
+            }
         }
         let http = builder.build().expect("the HTTP client could not be built");
         Client {
@@ -1010,6 +1196,8 @@ impl ClientBuilder {
             rules: self.rules,
             last_request: Mutex::new(None),
             clock: self.clock,
+            redirect: self.redirect,
+            any_host: self.any_host,
             unauthorized: self.unauthorized,
             hook: self.hook,
             notifier: self.notifier,
@@ -1315,6 +1503,9 @@ impl<'a> Request<'a> {
 pub struct Response {
     /// The status (2xx).
     pub status: u16,
+    /// The URL the answer came from: the one that was sent, or — with
+    /// [`Redirect::Follow`] — the last one of the chain.
+    pub url: String,
     /// The headers of the answer.
     pub headers: HeaderMap,
     /// The body, as it came.
@@ -1326,6 +1517,19 @@ impl Response {
     #[must_use]
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// The status (2xx).
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// The URL the answer came from: the one that was sent, or — with
+    /// [`Redirect::Follow`] — the last one of the chain (`reqwest::Response::url`).
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
     }
 
     /// The body as text (invalid UTF-8 replaced).
@@ -1470,6 +1674,57 @@ fn form_encode(fields: &[(String, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_keeps_the_body_only_for_307_and_308() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::LOCATION,
+            "https://other.example.test/x"
+                .parse()
+                .expect("a header value"),
+        );
+        let following = Client::builder()
+            .base_url("https://api.example.test")
+            .redirect(Redirect::Follow { limit: 3 })
+            .build();
+        // A 302 that answered a POST is sent on as a GET without the body, as a browser does.
+        let (to, method, same_body) = following
+            .redirect_to(302, &headers, "https://api.example.test/a", &Method::POST)
+            .expect("a redirect to follow");
+        assert_eq!(to, "https://other.example.test/x");
+        assert_eq!(method, Method::GET);
+        assert!(!same_body);
+        // A 307 keeps both the method and the body.
+        let (_, method, same_body) = following
+            .redirect_to(307, &headers, "https://api.example.test/a", &Method::POST)
+            .expect("a redirect to follow");
+        assert_eq!(method, Method::POST);
+        assert!(same_body);
+        // A location without a scheme is resolved against the URL that was sent.
+        let mut relative = HeaderMap::new();
+        relative.insert(
+            http::header::LOCATION,
+            "/b?x=1".parse().expect("a header value"),
+        );
+        assert_eq!(
+            following
+                .redirect_to(303, &relative, "https://api.example.test/a/c", &Method::GET)
+                .map(|(to, _, _)| to),
+            Some("https://api.example.test/b?x=1".to_string())
+        );
+        // Only an http(s) location is one this client follows.
+        assert!(following
+            .redirect_to(302, &relative, "ftp://api.example.test/a", &Method::GET)
+            .is_none());
+        // By default no redirect is followed at all.
+        let plain = Client::builder()
+            .base_url("https://api.example.test")
+            .build();
+        assert!(plain
+            .redirect_to(302, &headers, "https://api.example.test/a", &Method::GET)
+            .is_none());
+    }
 
     #[test]
     fn only_the_origin_of_the_api_gets_the_credentials() {
