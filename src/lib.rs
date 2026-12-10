@@ -50,8 +50,8 @@
 //!   URL and only goes to its origin.
 //! * [`ClientBuilder::redirect`] with [`Redirect::Follow`] follows up to `limit` redirects and
 //!   answers with the last one; [`Response::url`] says which URL that was. Every hop is built
-//!   afresh, so a chain that crosses hosts still leaves the cookie and the builder headers
-//!   behind.
+//!   afresh, so a chain that crosses hosts still leaves the cookie, the builder headers and
+//!   the headers of the one request behind.
 //! * [`ClientBuilder::proxy`] sends every request of the client through one proxy
 //!   (`reqwest::Proxy::all`).
 //!

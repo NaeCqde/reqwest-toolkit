@@ -80,8 +80,9 @@ pub enum Redirect {
     ///
     /// Every hop is built afresh, so the rule of the client still holds: the cookie is only
     /// sent to the origin of the base URL, and the builder headers only there (or everywhere
-    /// with [`ClientBuilder::any_host`]). A redirect that crosses hosts therefore leaves
-    /// both behind.
+    /// with [`ClientBuilder::any_host`]). The headers of the one request
+    /// ([`Request::header`]) stay on their own origin too. A redirect that crosses hosts
+    /// therefore leaves them behind.
     Follow {
         /// How many redirects one request follows before the chain is given up.
         limit: usize,
@@ -852,6 +853,10 @@ impl Client {
         let mut hops = 0usize;
         // A redirect that turns the request into a `GET` drops the body of the caller.
         let mut keep_body = true;
+        // The headers of one request (`extra`) belong to the URL the caller named, not to a
+        // URL a server sends us to: on a hop to another origin they are left behind, like the
+        // cookie and the builder headers (which `build` already keeps to the base origin).
+        let mut extra_for_hop = extra;
         loop {
             let attempt = if keep_body {
                 one_body(payload.as_deref_mut())
@@ -859,7 +864,7 @@ impl Client {
                 one_body(None)
             };
             let response = self
-                .build(&method, &target, extra, attempt, timeout, cookie)?
+                .build(&method, &target, extra_for_hop, attempt, timeout, cookie)?
                 .send()
                 .await
                 .map_err(|e| Error::Transport(format!("the request to {url} failed: {e}")))?;
@@ -887,6 +892,11 @@ impl Client {
             method = next_method;
             keep_body = same_body;
             target = to;
+            extra_for_hop = if same_origin(&target, url) {
+                extra
+            } else {
+                &[]
+            };
         }
     }
 
@@ -1184,9 +1194,10 @@ impl ClientBuilder {
             match reqwest::Proxy::all(proxy) {
                 Ok(proxy) => builder = builder.proxy(proxy),
                 // A proxy that is not a URL is told, not a panic: `build` has no `Result` to
-                // report it in, and a client without a proxy still works.
+                // report it in, and a client without a proxy still works. The proxy is not
+                // repeated in the message: its URL may hold a username and a password.
                 Err(error) => (self.notifier)(&format!(
-                    "the proxy {proxy:?} could not be read ({error}): the client goes out without a proxy"
+                    "the proxy could not be read ({error}): the client goes out without a proxy"
                 )),
             }
         }

@@ -155,9 +155,9 @@ let client = Client::builder()
 
 - **`any_host(true)`** — `User-Agent` と `header(..)` のヘッダを、フル URL が指すどのホストにも付けます(既定は `false`: ベース URL と同じ origin にだけ)。`Cookie` はこの対象外で、常にベース URL の origin にだけ乗ります
 - **`Redirect::Follow { limit }`** — `limit` 回までリダイレクトを追い、最後の応答を返します(`Response::url()` が最後の URL、`Response::status` はその応答のもの)。超過は `Error::Transport`(`redirected ... times`)。既定は `Redirect::None` で、3xx は `Error::Api` です
-  - 各ホップはクライアント自身が組み直すので、**別ホストへ渡るときは `Cookie` もビルダーのヘッダも付きません**(reqwest の追従は `Authorization` と `Cookie` しか落とさず、こちらのヘッダは次のホストへ運んでしまうため使っていません)
+  - 各ホップはクライアント自身が組み直すので、**別ホストへ渡るときは `Cookie` もビルダーのヘッダも、そのリクエストだけの `Request::header(..)` も付きません**(reqwest の追従は `Authorization` と `Cookie` しか落とさず、こちらのヘッダは次のホストへ運んでしまうため使っていません)
   - `303`(と `POST` に答えた `301`/`302`)は `GET` になり、本文は捨てます。`307`/`308` はメソッドと本文をそのまま送ります。本文がストリーム(`body_stream`)のときは作り直せないので `307`/`308` は追わず、その応答を結果にします
-- **`proxy(..)` / `proxy_opt(..)`** — `reqwest::Proxy::all` でクライアントの全リクエストを通します(`system-proxy` が読む OS・環境変数のプロキシは使われなくなります)。`proxy_opt(None)` は何もしません。URL として読めないプロキシで `build()` は**パニックしません**: プロキシ無しで動き、そのことを notifier に言います
+- **`proxy(..)` / `proxy_opt(..)`** — `reqwest::Proxy::all` でクライアントの全リクエストを通します(`system-proxy` が読む OS・環境変数のプロキシは使われなくなります)。`proxy_opt(None)` は何もしません。URL として読めないプロキシで `build()` は**パニックしません**: プロキシ無しで動き、そのことを notifier に言います(プロキシの URL 自体は、認証情報を含みうるので通知に載せません)
 
 ## 転送まわり
 
@@ -235,8 +235,8 @@ client
 ## ビルド
 
 ```sh
-cargo test                                  # 単体 29 件 + 統合 38 件 + doc 3 件
-cargo test --features stream                # 単体 30 件 + 統合 48 件 + doc 4 件
+cargo test                                  # 単体 29 件 + 統合 39 件 + doc 3 件
+cargo test --features stream                # 単体 30 件 + 統合 49 件 + doc 4 件
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features stream -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings

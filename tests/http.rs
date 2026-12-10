@@ -1607,6 +1607,61 @@ async fn a_redirect_to_another_host_carries_neither_the_cookie_nor_the_headers()
 }
 
 #[tokio::test]
+async fn a_redirect_to_another_host_carries_no_request_header_either() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+    api.reply(Reply::new(307).header("Location", format!("{}/final", other.base_url())));
+    other.reply(Reply::new(200));
+
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .redirect(Redirect::Follow { limit: 5 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get("/moved")
+        .header("Authorization", "Bearer secret")
+        .send()
+        .await
+        .expect("the redirect is followed");
+
+    // The caller named the API, not the host the server sent it to: a header of this one
+    // request is a credential there and stays there.
+    assert_eq!(
+        api.hits().remove(0).header("authorization"),
+        Some("Bearer secret")
+    );
+    assert_eq!(other.hits().remove(0).header("authorization"), None);
+
+    // On the caller's own origin it still goes along the chain.
+    let api = Server::start(Arc::clone(&clock));
+    api.reply(Reply::new(307).header("Location", "/final"));
+    api.reply(Reply::new(200));
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .redirect(Redirect::Follow { limit: 5 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get("/moved")
+        .header("Authorization", "Bearer secret")
+        .send()
+        .await
+        .expect("the redirect is followed");
+    assert_eq!(
+        api.hits().remove(0).header("authorization"),
+        Some("Bearer secret")
+    );
+    assert_eq!(
+        api.hits().remove(0).header("authorization"),
+        Some("Bearer secret")
+    );
+}
+
+#[tokio::test]
 async fn a_redirect_is_not_followed_unless_it_is_asked_for() {
     let clock = FakeClock::new();
     let api = Server::start(Arc::clone(&clock));
