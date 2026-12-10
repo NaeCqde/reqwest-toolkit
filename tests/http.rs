@@ -5,7 +5,7 @@
 //! the network.
 
 use reqwest_toolkit::{
-    Client, Clock, Error, RequestInterval, RetryPolicy, Rules, Unauthorized, Waits,
+    Client, Clock, Error, Redirect, RequestInterval, RetryPolicy, Rules, Unauthorized, Waits,
 };
 use std::future::Future;
 use std::io::{Read, Write};
@@ -148,6 +148,11 @@ impl Server {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         401 => "Unauthorized",
         404 => "Not Found",
         429 => "Too Many Requests",
@@ -1454,4 +1459,295 @@ async fn a_streamed_body_still_waits_the_interval() {
     // The interval does not need the body, so a body that cannot be made again still waits.
     assert_eq!(clock.sleeps(), vec![Duration::from_millis(200)]);
     assert_eq!(server.hits().len(), 2);
+}
+
+#[tokio::test]
+async fn the_builder_headers_reach_another_host_only_with_any_host() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+    let elsewhere = format!("{}/x", other.base_url());
+
+    // A full URL to another host: it is sent, but with none of the client's headers.
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .user_agent("scrape/1.0")
+        .header("X-Client-Version", "7")
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get(elsewhere.clone())
+        .send()
+        .await
+        .expect("the other host answers");
+    let hit = other.hits().remove(0);
+    assert_eq!(
+        hit.header("x-client-version"),
+        None,
+        "another host gets no builder header"
+    );
+    assert_eq!(
+        hit.header("user-agent"),
+        Some("scrape/1.0"),
+        "the user agent says what the client is, so it goes everywhere"
+    );
+
+    // `any_host` widens that to the builder headers, for this host and every other.
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .user_agent("scrape/1.0")
+        .header("X-Client-Version", "7")
+        .any_host(true)
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get(elsewhere)
+        .send()
+        .await
+        .expect("the other host answers");
+    let hit = other.hits().remove(1);
+    assert_eq!(hit.header("x-client-version"), Some("7"));
+    assert_eq!(hit.header("user-agent"), Some("scrape/1.0"));
+}
+
+#[tokio::test]
+async fn the_cookie_never_reaches_another_host_even_with_any_host() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .cookie("auth=secret")
+        .header("X-Client-Version", "7")
+        .any_host(true)
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get(format!("{}/x", other.base_url()))
+        .send()
+        .await
+        .expect("the other host answers");
+    let hit = other.hits().remove(0);
+    assert_eq!(hit.header("cookie"), None, "the session is the API's only");
+    assert_eq!(
+        hit.header("x-client-version"),
+        Some("7"),
+        "the headers are what any_host widens, not the cookie"
+    );
+
+    // The API itself still gets the cookie.
+    client.get("/x").send().await.expect("the API answers");
+    let hit = api.hits().remove(0);
+    assert_eq!(hit.header("cookie"), Some("auth=secret"));
+    assert_eq!(hit.header("x-client-version"), Some("7"));
+}
+
+#[tokio::test]
+async fn a_followed_redirect_answers_with_the_url_that_answered() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+    let end = format!("{}/final", other.base_url());
+    api.reply(Reply::new(302).header("Location", end.clone()));
+    other.reply(Reply::new(200).body(r#"{"ok":true}"#));
+
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .redirect(Redirect::Follow { limit: 5 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let response = client
+        .get("/moved")
+        .send()
+        .await
+        .expect("the redirect is followed");
+
+    assert_eq!(response.status, 200);
+    assert_eq!(response.url(), end, "the URL that answered");
+    assert_eq!(response.json::<serde_json::Value>().unwrap()["ok"], true);
+    assert_eq!(other.hits().len(), 1);
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_host_carries_neither_the_cookie_nor_the_headers() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+    api.reply(Reply::new(302).header("Location", format!("{}/final", other.base_url())));
+    other.reply(Reply::new(200));
+
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .cookie("auth=secret")
+        .header("X-Client-Version", "7")
+        .redirect(Redirect::Follow { limit: 5 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    let response = client
+        .get("/moved")
+        .send()
+        .await
+        .expect("the redirect is followed");
+
+    assert_eq!(response.status, 200);
+    // The hop that stayed on the API carried them.
+    let first = api.hits().remove(0);
+    assert_eq!(first.header("cookie"), Some("auth=secret"));
+    assert_eq!(first.header("x-client-version"), Some("7"));
+    // The hop to the other host did not.
+    let second = other.hits().remove(0);
+    assert_eq!(second.header("cookie"), None);
+    assert_eq!(second.header("x-client-version"), None);
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_host_carries_no_request_header_either() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+    api.reply(Reply::new(307).header("Location", format!("{}/final", other.base_url())));
+    other.reply(Reply::new(200));
+
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .redirect(Redirect::Follow { limit: 5 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get("/moved")
+        .header("Authorization", "Bearer secret")
+        .send()
+        .await
+        .expect("the redirect is followed");
+
+    // The caller named the API, not the host the server sent it to: a header of this one
+    // request is a credential there and stays there.
+    assert_eq!(
+        api.hits().remove(0).header("authorization"),
+        Some("Bearer secret")
+    );
+    assert_eq!(other.hits().remove(0).header("authorization"), None);
+
+    // On the caller's own origin it still goes along the chain.
+    let api = Server::start(Arc::clone(&clock));
+    api.reply(Reply::new(307).header("Location", "/final"));
+    api.reply(Reply::new(200));
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .redirect(Redirect::Follow { limit: 5 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client
+        .get("/moved")
+        .header("Authorization", "Bearer secret")
+        .send()
+        .await
+        .expect("the redirect is followed");
+    assert_eq!(
+        api.hits().remove(0).header("authorization"),
+        Some("Bearer secret")
+    );
+    assert_eq!(
+        api.hits().remove(0).header("authorization"),
+        Some("Bearer secret")
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_is_not_followed_unless_it_is_asked_for() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let other = Server::start(Arc::clone(&clock));
+    api.reply(Reply::new(302).header("Location", format!("{}/final", other.base_url())));
+
+    let client = client(&api, Arc::clone(&clock));
+    let error = client.get("/moved").send().await.expect_err("a 3xx");
+
+    match error {
+        Error::Api(api) => assert_eq!(api.status, 302),
+        other => panic!("a 3xx is Error::Api by default, not {other:?}"),
+    }
+    assert!(other.hits().is_empty(), "nothing followed the redirect");
+}
+
+#[tokio::test]
+async fn a_redirect_chain_longer_than_the_limit_is_given_up() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    // One hop more than the limit: each request is answered with a hop to the next.
+    api.reply(Reply::new(302).header("Location", "/one"));
+    api.reply(Reply::new(302).header("Location", "/two"));
+    api.reply(Reply::new(200));
+
+    let mut client = Client::builder()
+        .base_url(api.base_url())
+        .redirect(Redirect::Follow { limit: 1 })
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    // A transport error is retried by the default policy: one attempt makes the chain the
+    // reason of the error this test looks at.
+    client.rules_mut().fallback_mut().retry.max_attempts = 1;
+    let error = client
+        .get("/moved")
+        .send()
+        .await
+        .expect_err("the chain is longer than 1");
+
+    assert!(
+        matches!(error, Error::Transport(ref said) if said.contains("redirected")),
+        "{error:?}"
+    );
+    assert_eq!(api.hits().len(), 2, "the hop after the limit was not sent");
+}
+
+#[tokio::test]
+async fn a_proxy_that_is_not_a_url_is_told_and_does_not_panic() {
+    let clock = FakeClock::new();
+    let api = Server::start(Arc::clone(&clock));
+    let said = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&said);
+
+    // Reading the proxy is part of `build`: a URL it cannot be made from is reported to the
+    // notifier, not a panic.
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .proxy("://not a proxy")
+        .notifier(move |message: &str| told.lock().unwrap().push(message.to_string()))
+        .clock(Arc::clone(&clock))
+        .build();
+
+    {
+        let said = said.lock().unwrap();
+        assert!(
+            said.iter().any(|message| message.contains("proxy")),
+            "the client says the proxy was not read: {said:?}"
+        );
+    }
+    // No proxy was installed, so the request still goes out directly.
+    let response = client
+        .get("/x")
+        .send()
+        .await
+        .expect("a client without a proxy still works");
+    assert_eq!(response.status, 200);
+    assert_eq!(api.hits().len(), 1);
+
+    // `proxy_opt(None)` leaves the client without a proxy too.
+    let client = Client::builder()
+        .base_url(api.base_url())
+        .proxy_opt(None)
+        .quiet()
+        .clock(Arc::clone(&clock))
+        .build();
+    client.get("/x").send().await.expect("no proxy");
+    assert_eq!(api.hits().len(), 2);
 }

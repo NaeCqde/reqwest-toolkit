@@ -42,7 +42,18 @@
 //!
 //! The cookie and the SDK headers are only sent to the origin of the base URL (the same
 //! scheme, host and port), and redirects are not followed, so they cannot leak to another
-//! host.
+//! host. Three switches change that for a client that needs it — a scrape client that talks to
+//! many hosts:
+//!
+//! * [`ClientBuilder::any_host`] sends the builder headers (`User-Agent` and `header(...)`) to
+//!   every host a full URL names. The cookie is never widened: it stays a session of the base
+//!   URL and only goes to its origin.
+//! * [`ClientBuilder::redirect`] with [`Redirect::Follow`] follows up to `limit` redirects and
+//!   answers with the last one; [`Response::url`] says which URL that was. Every hop is built
+//!   afresh, so a chain that crosses hosts still leaves the cookie, the builder headers and
+//!   the headers of the one request behind.
+//! * [`ClientBuilder::proxy`] sends every request of the client through one proxy
+//!   (`reqwest::Proxy::all`).
 //!
 //! See `README.md` of the crate for the defaults and how to change them.
 
@@ -58,7 +69,7 @@ mod rules;
 #[cfg(feature = "stream")]
 pub use client::StreamResponse;
 pub use client::{
-    default_user_agent, Client, ClientBuilder, Notifier, Request, Response, Unauthorized,
+    default_user_agent, Client, ClientBuilder, Notifier, Redirect, Request, Response, Unauthorized,
     UnauthorizedHook, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
 };
 pub use clock::{Clock, SystemClock};
